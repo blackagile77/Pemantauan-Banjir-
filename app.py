@@ -200,7 +200,7 @@ with st.sidebar:
         ]
     )
     tampilkan_kontur = st.checkbox("Tampilkan Kontur Lembah 2m", value=True)
-    tampilkan_hidrologi = st.checkbox("Tampilkan Analisis Teknis & Prediksi Waktu", value=True)
+    tampilkan_hidrologi = st.checkbox("Tampilkan Analisis Teknis & Triase Aset", value=True)
 
 # ==============================================================================
 # 4. FUNGSI PENARIKAN DATA REAL-TIME & PRAKIRAAN 72 JAM BMKG
@@ -409,15 +409,27 @@ def analisis_lengkap_bws(b_w, h_b, n_man, b_des, h_tanggul_add, n_des, rad_semp,
     for idx, feat in enumerate(rawan_list.get("features", []), start=1):
         p = feat.get("properties", {})
         h_elev = round(float(p.get("hand_m", 0)), 2)
-        zona_lbl = "Bahaya Tinggi (<1.5m)" if h_elev <= 1.5 else "Bahaya Sedang (1.5-2.5m)"
+        in_s = bool(p.get("in_sempadan"))
+
+        if h_elev <= 1.5 and in_s:
+            prioritas_lbl = "Prioritas 1 (Kritis Sempadan & Elevasi Rendah)"
+            tindakan_lbl = "Wajib Cek Peil Lantai & Evakuasi Dini"
+        elif h_elev <= 1.5:
+            prioritas_lbl = "Prioritas 1 (Kerentanan Tinggi <1.5m)"
+            tindakan_lbl = "Verifikasi Peil Lantai / Rumah Panggung"
+        else:
+            prioritas_lbl = "Prioritas 2 (Kerentanan Sedang 1.5-2.5m)"
+            tindakan_lbl = "Pantau Drainase & Tanggul Lokal"
+
         bldg_rows.append({
             "No": idx,
             "Latitude": round(float(p.get("lat", 0)), 6),
             "Longitude": round(float(p.get("lon", 0)), 6),
-            "Elevasi dari Air (m)": h_elev,
+            "Elevasi Relatif HAND (m)": h_elev,
             "Luas Atap (m²)": round(float(p.get("luas_bangunan_m2", 0)), 1),
-            kolom_sempadan: "YA (Melanggar)" if p.get("in_sempadan") else "Tidak",
-            "Klasifikasi Risiko": zona_lbl
+            kolom_sempadan: "YA (Melanggar)" if in_s else "Tidak",
+            "Kelas Triase Kerentanan": prioritas_lbl,
+            "Rekomendasi Verifikasi": tindakan_lbl
         })
 
     skenario = [
@@ -432,7 +444,7 @@ def analisis_lengkap_bws(b_w, h_b, n_man, b_des, h_tanggul_add, n_des, rad_semp,
         Q_luap_eks = max(0.0, Q_limp - Q_kap)
         Q_luap_des = max(0.0, Q_limp - Q_desain)
         tinggi_gen = 0.0 if Q_luap_eks == 0 else (Q_luap_eks / (40.0 * 1.2)) ** 0.6
-        ket_eks = "AMAN" if Q_luap_eks == 0 else ("BANJIR MERENDAM RUMAH" if tinggi_gen >= 0.8 else "WASPADA (Meluap ke bantaran)")
+        ket_eks = "AMAN" if Q_luap_eks == 0 else ("BANJIR MERENDAM BANTARAN" if tinggi_gen >= 0.8 else "WASPADA (Meluap ke bantaran)")
         ket_des = "AMAN (Tertampung Desain)" if Q_luap_des == 0 else f"Masih Luap {Q_luap_des:.2f} m³/dtk"
         rows.append({
             "Skenario Hujan": nama,
@@ -513,7 +525,7 @@ elif status["nowcast_aktif"]:
 active_coords = st.session_state["custom_river_coords"]
 bws = None
 if gee_aktif:
-    with st.spinner("Menghitung hidrologi DAS & menyinkronkan waktu kritis genangan BMKG..."):
+    with st.spinner("Menghitung hidrologi DAS & menyusun triase kerentanan bangunan..."):
         bws = analisis_lengkap_bws(
             b_width, h_bank, n_manning,
             b_desain, h_tanggul, n_desain,
@@ -575,25 +587,25 @@ if bws is not None:
 
     if not bws["df_bldg"].empty:
         est_waktu_list = []
-        est_tinggi_cm_list = []
+        est_indikasi_list = []
         for _, row_b in bws["df_bldg"].iterrows():
-            elev_b = row_b["Elevasi dari Air (m)"]
+            elev_b = row_b["Elevasi Relatif HAND (m)"]
             if slot_meluap_pertama is not None and puncak_muka_air_m >= elev_b:
                 proporsi_tinggi = min(1.0, elev_b / max(puncak_muka_air_m, 0.01))
                 tambahan_menit = int(round((slot_meluap_pertama["tp_menit"] * 0.5) * proporsi_tinggi))
                 waktu_kena = slot_meluap_pertama["dt_mulai"] + timedelta(minutes=tambahan_menit)
-                genangan_cm = int(round((puncak_muka_air_m - elev_b) * 100))
+                selisih_cm = int(round((puncak_muka_air_m - elev_b) * 100))
                 est_waktu_list.append(f"⚠️ ~{waktu_kena.strftime('%d %b, %H:%M WITA')}")
-                est_tinggi_cm_list.append(f"+{max(genangan_cm, 1)} cm")
+                est_indikasi_list.append(f"Potensi +{max(selisih_cm, 1)} cm (Cek Peil Lantai)")
             elif slot_meluap_pertama is not None:
-                est_waktu_list.append("Aman (Di atas muka air banjir)")
-                est_tinggi_cm_list.append("0 cm")
+                est_waktu_list.append("Relatif Aman (Di atas estimasi muka air)")
+                est_indikasi_list.append("0 cm (Pantau Drainase Lokal)")
             else:
                 est_waktu_list.append("Aman (Tidak ada prediksi luapan)")
-                est_tinggi_cm_list.append("0 cm")
+                est_indikasi_list.append("0 cm")
 
         bws["df_bldg"]["Jendela Waktu Kritis"] = est_waktu_list
-        bws["df_bldg"]["Estimasi Tinggi Air"] = est_tinggi_cm_list
+        bws["df_bldg"]["Indikasi Genangan (Skrining)"] = est_indikasi_list
 
 hujan = status["curah_hujan_mm"]
 nowcast = status["nowcast_aktif"]
@@ -648,12 +660,12 @@ sel_bldg = st.session_state.get("selected_bldg")
 if sel_bldg:
     map_center = [sel_bldg["Latitude"], sel_bldg["Longitude"]]
     map_zoom = 19
-    kolom_semp_aktif = bws["kolom_sempadan"] if bws else f"Sempadan {radius_sempadan}m"
     st.info(
-        f"🎯 **Fokus Peta ke Bangunan #{sel_bldg['No']}** | "
+        f"🎯 **Fokus Triase Bangunan #{sel_bldg['No']}** | "
         f"Koordinat: `{sel_bldg['Latitude']}, {sel_bldg['Longitude']}` | "
-        f"Elevasi dari Air: **{sel_bldg['Elevasi dari Air (m)']} m** | "
-        f"Jendela Waktu Kritis: **{sel_bldg.get('Jendela Waktu Kritis', '-')}**"
+        f"Elevasi Relatif HAND: **{sel_bldg['Elevasi Relatif HAND (m)']} m** | "
+        f"Status: **{sel_bldg.get('Kelas Triase Kerentanan', '-')}** | "
+        f"Tindakan: **{sel_bldg.get('Rekomendasi Verifikasi', '-')}**"
     )
     if st.button("🔄 Kembalikan Tampilan Peta ke Seluruh Alur Sungai"):
         st.session_state["selected_bldg"] = None
@@ -758,7 +770,7 @@ if gee_aktif:
             m,
             impacted_buildings,
             {"color": "yellow", "fillColor": "red", "pointSize": 7, "width": 2},
-            "ALERT: Bangunan Terdampak Aktif",
+            "ALERT: Bangunan Prioritas Triase Aktif",
             show=True
         )
 
@@ -785,18 +797,20 @@ folium.CircleMarker(
 if sel_bldg:
     kolom_semp_aktif = bws["kolom_sempadan"] if bws else f"Sempadan {radius_sempadan}m"
     popup_html = (
-        f"<div style='font-family:sans-serif; min-width:210px;'>"
-        f"<b>🏠 Bangunan Rawan #{sel_bldg['No']}</b><br>"
-        f"Elevasi dari Air: <b>{sel_bldg['Elevasi dari Air (m)']} m</b><br>"
+        f"<div style='font-family:sans-serif; min-width:230px;'>"
+        f"<b>🏠 Bangunan Triase #{sel_bldg['No']}</b><br>"
+        f"Elevasi Relatif HAND (30m): <b>{sel_bldg['Elevasi Relatif HAND (m)']} m</b><br>"
+        f"Status Triase: <b>{sel_bldg.get('Kelas Triase Kerentanan', '-')}</b><br>"
         f"Jendela Waktu Kritis: <b>{sel_bldg.get('Jendela Waktu Kritis', '-')}</b><br>"
-        f"Estimasi Tinggi Air: <b>{sel_bldg.get('Estimasi Tinggi Air', '-')}</b><br>"
-        f"{kolom_semp_aktif}: <b>{sel_bldg.get(kolom_semp_aktif, '-')}</b>"
+        f"{kolom_semp_aktif}: <b>{sel_bldg.get(kolom_semp_aktif, '-')}</b><br>"
+        f"<hr style='margin:6px 0;'>"
+        f"<span style='font-size:11px; color:#444;'><i>Catatan: Indikasi skrining makro DEM 30m. Wajib verifikasi peil lantai (rumah panggung vs. lantai tanah) & drainase lokal.</i></span>"
         f"</div>"
     )
     folium.Marker(
         location=[sel_bldg["Latitude"], sel_bldg["Longitude"]],
-        popup=folium.Popup(popup_html, max_width=260),
-        tooltip=f"Bangunan #{sel_bldg['No']} | {sel_bldg.get('Jendela Waktu Kritis', '')}",
+        popup=folium.Popup(popup_html, max_width=280),
+        tooltip=f"Bangunan #{sel_bldg['No']} | {sel_bldg.get('Kelas Triase Kerentanan', '')}",
         icon=folium.Icon(color="purple", icon="home", prefix="fa")
     ).add_to(m)
     folium.Circle(
@@ -846,7 +860,7 @@ with st.sidebar:
 # ==============================================================================
 if gee_aktif and tampilkan_hidrologi and bws is not None:
     st.divider()
-    st.subheader("📊 Evaluasi Kapasitas Palung, Prediksi Waktu Kritis & Dampak Aset (BWS)")
+    st.subheader("📊 Evaluasi Kapasitas Palung, Prediksi Waktu Kritis & Triase Aset (BWS)")
 
     st.markdown("##### 1. Perbandingan Kapasitas Palung Eksisting vs. Rencana Desain Konstruksi")
     c1, c2, c3, c4 = st.columns(4)
@@ -859,7 +873,7 @@ if gee_aktif and tampilkan_hidrologi and bws is not None:
     c3.metric("Panjang & Kemiringan Sungai", f"{bws['L_m']:.0f} m", f"Slope: {bws['S_slope']:.4f} | Tc: {bws['tc_min']:.1f} mnt", delta_color="off")
     c4.metric("Koefisien Limpasan DAS (C)", f"{bws['c_runoff']:.2f}", "Berbasis Tutupan Lahan ESA 10m", delta_color="off")
 
-    st.markdown(f"##### 2. Inventarisasi Bangunan Terdampak, Sempadan {radius_sempadan}m & Lahan Pertanian")
+    st.markdown(f"##### 2. Inventarisasi Bangunan Prioritas, Sempadan {radius_sempadan}m & Lahan Pertanian")
     a1, a2, a3, a4 = st.columns(4)
     a1.metric("Bangunan Zona Rawan (<2.5m)", f"{bws['jml_rawan']} Unit", "Google Open Buildings v3", delta_color="off")
     a2.metric(f"Bangunan di Sempadan {radius_sempadan}m", f"{bws['jml_sempadan']} Unit", "Permen PUPR No. 28/2015", delta_color="inverse")
@@ -870,7 +884,7 @@ if gee_aktif and tampilkan_hidrologi and bws is not None:
         "⏱️ Estimasi Jendela Waktu Kritis Luapan (Prakiraan BMKG 72 Jam)",
         "📋 Tabel Simulasi Debit & Efektivitas Tanggul",
         "📈 Profil Memanjang Sungai (Long Section) & Hidrograf Banjir",
-        "📍 Daftar Bangunan & Prioritas Peringatan Dini (Klik untuk Fokus Peta)"
+        "📍 Triase Prioritas Bangunan & Verifikasi Lapangan (Klik untuk Fokus Peta)"
     ])
 
     with tab_pred:
@@ -920,13 +934,17 @@ if gee_aktif and tampilkan_hidrologi and bws is not None:
 
     with tab3:
         if not bws["df_bldg"].empty:
-            st.caption("💡 **Tip Interaktif:** Klik kotak centang di sebelah kiri salah satu baris bangunan di bawah untuk melihat posisinya di peta atas beserta estimasi jendela waktu kritisnya.")
+            st.info(
+                "ℹ️ **Catatan Akurasi Titik Bangunan:** Nilai HAND diturunkan dari **Copernicus DEM GLO-30 (resolusi 30m)** dan tapak atap 2D **Google Open Buildings v3**. "
+                "Daftar ini berfungsi sebagai **triase prioritas survei & evakuasi**, karena belum memperhitungkan elevasi peil lantai bangunan (rumah panggung vs. lantai tanah) maupun drainase mikro setempat."
+            )
+            st.caption("💡 **Tip Interaktif:** Klik kotak centang di sebelah kiri salah satu baris bangunan di bawah untuk melihat posisinya di peta atas.")
             col_dl1, col_dl2 = st.columns(2)
             csv_data = bws["df_bldg"].to_csv(index=False).encode("utf-8")
             col_dl1.download_button(
-                label="📥 Unduh Tabel Bangunan & Jendela Waktu Kritis (CSV)",
+                label="📥 Unduh Tabel Triase Bangunan & Jendela Waktu (CSV)",
                 data=csv_data,
-                file_name="prediksi_waktu_genangan_dumati_talumelito.csv",
+                file_name="triase_bangunan_rawan_banjir_dumati_talumelito.csv",
                 mime="text/csv"
             )
             col_dl2.download_button(
@@ -968,9 +986,10 @@ with st.expander("📘 Metodologi Hidrologi, Persamaan Hidrolika & Batasan Tekni
     * **Kapasitas Tampung Palung (Persamaan Manning):** $Q_{{\\text{{kap}}}} = \\frac{{1}}{{n}} \\cdot A \\cdot R^{{2/3}} \\cdot S^{{1/2}}$, membandingkan kondisi palung eksisting ($n = {n_manning:.3f}$) terhadap rencana normalisasi/pasangan batu ($n = {n_desain:.3f}$).
     * **Waktu Konsentrasi & Hidrograf:** Menggunakan **Rumus Kirpich** ($T_c = 0,0195 \\cdot L^{{0,77}} \\cdot S^{{-0,385}}$) yang dipadukan dengan **Hidrograf Satuan Sintetik (HSS) Segitiga SCS** ($T_p = 0,6 T_c$; $T_b = 2,67 T_p$).
     * **Estimasi Tinggi Luapan Bantaran:** Menggunakan pendekatan *rating curve* penampang meluap berbasis hukum Manning ($h \\propto Q_{{\\text{{luap}}}}^{{0,6}}$) pada lebar efektif dataran banjir.
-    * **Kerentanan Bangunan & Sempadan:** Menggunakan model **HAND (*Height Above Nearest Drainage*)** dari **Copernicus DEM GLO-30** yang ditumpangsusunkan dengan tapak bangunan **Google Open Buildings v3** serta zona penyangga **{radius_sempadan} meter** sesuai **Permen PUPR No. 28/PRT/M/2015** (*{label_sempadan_pilihan}*).
+    * **Triase Kerentanan Bangunan & Sempadan:** Menggunakan model **HAND (*Height Above Nearest Drainage*)** dari **Copernicus DEM GLO-30** yang ditumpangsusunkan dengan tapak bangunan **Google Open Buildings v3** serta zona penyangga **{radius_sempadan} meter** sesuai **Permen PUPR No. 28/PRT/M/2015** (*{label_sempadan_pilihan}*).
 
-    **2. Ruang Lingkup & Rekomendasi Tindak Lanjut Lapangan:**
-    * Sistem ini dirancang sebagai **Instrumen Skrining Cepat (*Rapid Assessment*) & Peringatan Dini (*Early Warning*)** berbasis integrasi data satelit dan prakiraan cuaca real-time BMKG (3-jaman & Nowcast).
+    **2. Ruang Lingkup, Akurasi Titik Rumah & Rekomendasi Tindak Lanjut:**
+    * Sistem ini dirancang sebagai **Instrumen Skrining Cepat (*Rapid Assessment*), Triase Prioritas Aset & Peringatan Dini (*Early Warning*)** berbasis integrasi data satelit dan prakiraan cuaca real-time BMKG (3-jaman & Nowcast).
+    * Karena resolusi spasial DEM global adalah 30 meter dan data tapak bangunan bersifat 2D (belum memuat elevasi peil lantai rumah panggung maupun jaringan drainase mikro), status pada level titik bangunan merepresentasikan **prioritas survei & evakuasi**, bukan kepastian tinggi genangan absolut per rumah.
     * Untuk tahap **Detail Engineering Design (DED)** dan penetapan elevasi mercu tanggul final, hasil skrining ini direkomendasikan untuk dikalibrasi menggunakan **pengukuran batimetri/potongan melintang terestrial (Total Station/Waterpass)**, data **Pos Duga Air (PDA) & Pos Curah Hujan (PCH) telemetri BWS**, serta pemodelan hidrodinamika 1D/2D (**HEC-RAS**) guna memperhitungkan efek pembendungan hilir (*backwater*).
     """)
