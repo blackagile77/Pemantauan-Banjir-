@@ -1,16 +1,14 @@
 import json
-import math
 import requests
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
 import ee
 import folium
-import geemap.foliumap as geemap
-import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
+from streamlit_folium import st_folium
 
 # ==============================================================================
 # 1. KONFIGURASI HALAMAN & AUTO-REFRESH (SETIAP 5 MENIT)
@@ -44,7 +42,26 @@ try:
     gee_aktif = True
 except Exception as e:
     gee_aktif = False
-    st.warning(f"⚠️ Koneksi GEE belum aktif di Streamlit Secrets: {e}. Hanya panel cuaca BMKG yang berjalan.")
+    st.warning(f"⚠️ Koneksi GEE belum aktif di Streamlit Secrets ({e}). Hanya panel cuaca BMKG yang aktif.")
+
+# Fungsi helper untuk menambahkan layer GEE langsung ke peta Folium (Bebas error Python 3.14)
+def add_ee_layer(folium_map, ee_object, vis_params, name, show=True, opacity=1.0):
+    try:
+        if isinstance(ee_object, ee.FeatureCollection):
+            ee_object = ee_object.style(**vis_params)
+            vis_params = {}
+        map_id_dict = ee.Image(ee_object).getMapId(vis_params)
+        folium.raster_layers.TileLayer(
+            tiles=map_id_dict["tile_fetcher"].url_format,
+            attr="Google Earth Engine",
+            name=name,
+            overlay=True,
+            control=True,
+            show=show,
+            opacity=opacity
+        ).add_to(folium_map)
+    except Exception as err:
+        st.caption(f"Info layer '{name}': {err}")
 
 # ==============================================================================
 # 3. KONFIGURASI LOKUS & PARAMETER HIDROLOGI SUNGAI (DESA DUMATI - TELAGA BIRU)
@@ -54,7 +71,6 @@ LON_LOKUS = 123.017057
 KODE_DESA_BMKG = "75.01.02.2007"  # Desa Dumati, Kec. Telaga Biru
 KECAMATAN_PANTAU = ["Telaga Biru", "Limboto", "Tilango"]
 
-# Koordinat default alur sungai kajian di sekitar titik pusat lokus (Hulu -> Hilir)
 DEFAULT_RIVER_COORDS = [
     [123.0188, 0.6638],
     [123.0181, 0.6615],
@@ -63,7 +79,6 @@ DEFAULT_RIVER_COORDS = [
     [123.0161, 0.6542]
 ]
 
-# Sidebar pengaturan parameter sungai & simulasi
 with st.sidebar:
     st.header("⚙️ Parameter Sungai & Kajian")
     st.caption("Sesuaikan dimensi palung sungai untuk perhitungan debit Manning:")
@@ -77,7 +92,7 @@ with st.sidebar:
         ["Real-Time Otomatis (BMKG / Satelit)", "Simulasi WASPADA (Hujan 15 mm)", "Simulasi AWAS (Hujan Ekstrem 45 mm)"]
     )
     tampilkan_kontur = st.checkbox("Tampilkan Kontur Lembah 2m", value=True)
-    tampilkan_hidrologi = st.checkbox("Tampilkan Tabel Hidrologi & Historis CHIRPS", value=True)
+    tampilkan_hidrologi = st.checkbox("Tampilkan Tabel Hidrologi & Simulasi Debit", value=True)
 
 # ==============================================================================
 # 4. FUNGSI PENARIKAN DATA REAL-TIME BMKG & SATELIT GEE
@@ -166,7 +181,6 @@ if status["curah_hujan_mm"] is None:
     status["sumber_data"] = "Satelit JAXA GSMaP (Akumulasi 24 Jam di ROI)"
     status["kondisi_cuaca"] = "Pemantauan Radar/Satelit"
 
-# Terapkan mode simulasi jika dipilih user di sidebar
 if mode_simulasi == "Simulasi WASPADA (Hujan 15 mm)":
     status["curah_hujan_mm"] = 15.0
     status["sumber_data"] = "SIMULASI UJI SISTEM"
@@ -206,10 +220,18 @@ st.markdown(f"""
 """, unsafe_allow_html=True)
 
 # ==============================================================================
-# 6. PEMODELAN SPASIAL MORFOLOGI LEMBAH, ZONA BANJIR & BANGUNAN (GEE)
+# 6. PEMODELAN SPASIAL MORFOLOGI LEMBAH, ZONA BANJIR & BANGUNAN (FOLIUM + GEE)
 # ==============================================================================
-m = geemap.Map(center=[LAT_LOKUS, LON_LOKUS], zoom=15)
-m.add_basemap("Esri.WorldImagery")
+m = folium.Map(location=[LAT_LOKUS, LON_LOKUS], zoom_start=15, tiles=None)
+
+# Basemap Satelit Esri World Imagery
+folium.TileLayer(
+    tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    attr="Esri WorldImagery",
+    name="Esri WorldImagery (Satelit)",
+    overlay=False,
+    control=True
+).add_to(m)
 
 if gee_aktif:
     titik_lokus = ee.Geometry.Point([LON_LOKUS, LAT_LOKUS])
@@ -217,38 +239,31 @@ if gee_aktif:
     flood_corridor = river_line.buffer(300)
     roi_kajian = titik_lokus.buffer(1200)
 
-    # DEM Resolusi Tinggi (Copernicus DEM 30m di-resample bicubic)
     dem = (ee.ImageCollection("COPERNICUS/DEM/GLO30")
            .select("DEM")
            .mosaic()
            .resample("bicubic")
            .clip(roi_kajian))
 
-    # Kontur Lembah Detail (Interval 2m)
     if tampilkan_kontur:
         lines = ee.List.sequence(0, 500, 2)
         def create_contour(elev):
             elev = ee.Number(elev)
             return dem.subtract(elev).zeroCrossing().multiply(elev).selfMask()
         contours = ee.ImageCollection(lines.map(create_contour)).mosaic()
-        m.addLayer(contours, {"palette": ["#ffff00"]}, "Kontur Lembah Detail (Interval 2m)", True, 0.5)
+        add_ee_layer(m, contours, {"palette": ["#ffff00"]}, "Kontur Lembah Detail (Interval 2m)", show=True, opacity=0.5)
 
-    # Local HAND (Tinggi Relatif Tanah dari Dasar Sungai)
     river_fc = ee.FeatureCollection([ee.Feature(river_line)])
     river_raster = river_fc.reduceToImage(properties=[], reducer=ee.Reducer.countEvery()).unmask(0)
     river_elev = dem.updateMask(river_raster.gt(0))
     nearest_river_elev = river_elev.focalMean(radius=150, units="meters").unmask(dem)
     local_hand = dem.subtract(nearest_river_elev).max(0).clip(flood_corridor)
 
-    # 3 Kelas Zona Rawan Luapan Banjir
     zone_high = local_hand.lte(1.5).selfMask()
     zone_med = local_hand.gt(1.5).And(local_hand.lte(3.0)).selfMask()
     zone_low = local_hand.gt(3.0).And(local_hand.lte(5.0)).selfMask()
+    riparian_buffer = ee.FeatureCollection([ee.Feature(river_line.buffer(15))])
 
-    # Koridor Bantaran 15m
-    riparian_buffer = river_line.buffer(15)
-
-    # Titik Bangunan Terdampak (Google Open Buildings v3)
     buildings = ee.FeatureCollection("GOOGLE/Research/open-buildings/v3/polygons").filterBounds(flood_corridor)
     def check_flooded_building(feat):
         centroid = feat.geometry().centroid(1)
@@ -258,42 +273,55 @@ if gee_aktif:
     bldg_centroids = buildings.map(check_flooded_building).filter(ee.Filter.notNull(["hand_m"]))
     impacted_buildings = bldg_centroids.filter(ee.Filter.lte("hand_m", 2.5))
 
-    # Tambahkan Layer ke Peta Interaktif
-    m.addLayer(riparian_buffer, {"color": "#ffff00"}, "Zona Bantaran / Koridor Sungai (15m)", True, 0.35)
-    m.addLayer(zone_low, {"palette": ["#ffff00"]}, "Zona Banjir Ekstrem (3 - 5m)", level.startswith("AWAS"), 0.45)
-    m.addLayer(zone_med, {"palette": ["#ff8800"]}, "Zona Banjir Sedang (1.5 - 3m)", not level.startswith("AMAN"), 0.55)
-    m.addLayer(zone_high, {"palette": ["#ff0000"]}, "Zona Bahaya Tinggi (0 - 1.5m)", True, 0.65)
-    m.addLayer(river_fc.style(color="#00ffff", width=3), {}, "Alur Sungai Kajian")
-    m.addLayer(impacted_buildings, {"color": "#ff00ff"}, "Titik Bangunan Zona Rawan (<2.5m)")
+    add_ee_layer(m, riparian_buffer, {"color": "#ffff00", "fillColor": "#ffff0044"}, "Zona Bantaran / Koridor Sungai (15m)", show=True, opacity=0.4)
+    add_ee_layer(m, zone_low, {"palette": ["#ffff00"]}, "Zona Banjir Ekstrem (3 - 5m)", show=level.startswith("AWAS"), opacity=0.45)
+    add_ee_layer(m, zone_med, {"palette": ["#ff8800"]}, "Zona Banjir Sedang (1.5 - 3m)", show=(not level.startswith("AMAN")), opacity=0.55)
+    add_ee_layer(m, zone_high, {"palette": ["#ff0000"]}, "Zona Bahaya Tinggi (0 - 1.5m)", show=True, opacity=0.65)
+    add_ee_layer(m, river_fc, {"color": "#00ffff", "width": 3}, "Alur Sungai Kajian", show=True)
+    add_ee_layer(m, impacted_buildings, {"color": "#ff00ff", "pointSize": 4}, "Titik Bangunan Zona Rawan (<2.5m)", show=True)
 
-    # Jika status WASPADA/AWAS, beri sorotan merah berkontras tinggi pada bangunan terdampak
     if not level.startswith("AMAN"):
-        m.addLayer(
-            impacted_buildings.style(color="yellow", fillColor="red", pointSize=7, width=2),
-            {},
-            "ALERT: Bangunan Terdampak Aktif"
+        add_ee_layer(
+            m,
+            impacted_buildings,
+            {"color": "yellow", "fillColor": "red", "pointSize": 7, "width": 2},
+            "ALERT: Bangunan Terdampak Aktif",
+            show=True
         )
 
-    # Titik Pusat Monitor Real-Time
-    fc_monitor = ee.FeatureCollection([ee.Feature(titik_lokus, {"status": level, "hujan_mm": hujan})])
-    m.addLayer(
-        fc_monitor.style(color="white", fillColor=warna_pin, pointSize=10, width=2),
-        {},
-        f"Monitor Real-Time ({level.split()[0]} - {hujan} mm)"
+    fc_monitor = ee.FeatureCollection([ee.Feature(titik_lokus)])
+    add_ee_layer(
+        m,
+        fc_monitor,
+        {"color": "white", "fillColor": warna_pin, "pointSize": 10, "width": 2},
+        f"Monitor Real-Time ({level.split()[0]} - {hujan} mm)",
+        show=True
     )
 
-# Tampilkan Peta di Web
-m.to_streamlit(height=600)
+# Marker titik pusat lokus
+folium.CircleMarker(
+    location=[LAT_LOKUS, LON_LOKUS],
+    radius=7,
+    color="white",
+    weight=2,
+    fill=True,
+    fill_color=border_color,
+    fill_opacity=0.9,
+    popup=f"<b>Lokus Pantau</b><br>Status: {level}<br>Hujan: {hujan} mm"
+).add_to(m)
+
+folium.LayerControl(collapsed=False).add_to(m)
+st_folium(m, width=None, height=600, returned_objects=[])
 
 # ==============================================================================
-# 7. PANEL ANALISIS HIDROLOGI MANNING & SIMULASI DEBIT (OPSIONAL DI BAWAH PETA)
+# 7. PANEL ANALISIS HIDROLOGI MANNING & SIMULASI DEBIT
 # ==============================================================================
 if gee_aktif and tampilkan_hidrologi:
     st.divider()
     st.subheader("📊 Analisis Kapasitas Palung Sungai & Simulasi Luapan")
 
     @st.cache_data(ttl=3600)
-    def hitung_hidrologi_dan_chirps(b_w, h_b, n_man):
+    def hitung_hidrologi(b_w, h_b, n_man):
         r_line = ee.Geometry.LineString(DEFAULT_RIVER_COORDS)
         catchment = r_line.buffer(500)
         dem_c = ee.ImageCollection("COPERNICUS/DEM/GLO30").select("DEM").mosaic().resample("bicubic").clip(catchment)
@@ -326,7 +354,6 @@ if gee_aktif and tampilkan_hidrologi:
         Q_kap = (1.0 / n_man) * A_ch * (R_hyd ** (2 / 3)) * (S_slope ** 0.5)
         I_meluap = Q_kap / (0.00278 * c_runoff * area_ha)
 
-        # Simulasi 4 skenario hujan
         skenario = [
             ("Hujan Sedang (15 mm/jam)", 15.0),
             ("Hujan Lebat (30 mm/jam)", 30.0),
@@ -348,10 +375,7 @@ if gee_aktif and tampilkan_hidrologi:
             })
 
         return {
-            "pct_forest": pct_forest,
-            "pct_open": pct_open,
             "c_runoff": c_runoff,
-            "S_slope": S_slope,
             "tc_min": tc_min,
             "Q_kap": Q_kap,
             "I_meluap": I_meluap,
@@ -359,7 +383,7 @@ if gee_aktif and tampilkan_hidrologi:
         }
 
     with st.spinner("Menghitung parameter hidrologi DAS & kapasitas palung..."):
-        hidro = hitung_hidrologi_dan_chirps(b_width, h_bank, n_manning)
+        hidro = hitung_hidrologi(b_width, h_bank, n_manning)
 
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Kapasitas Palung (Q_max)", f"{hidro['Q_kap']:.2f} m³/dtk")
