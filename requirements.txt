@@ -1,8 +1,7 @@
 streamlit
 streamlit-autorefresh
-geemap
+streamlit-folium
 earthengine-api
 folium
 requests
 pandas
-matplotlib
