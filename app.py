@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import ee
 import folium
+from folium.plugins import Draw
 import pandas as pd
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
@@ -19,7 +20,6 @@ st.set_page_config(
     layout="wide"
 )
 
-# Refresh otomatis setiap 5 menit tanpa perlu menekan tombol Run
 st_autorefresh(interval=5 * 60 * 1000, key="refresh_banjir_kps")
 
 # ==============================================================================
@@ -44,7 +44,6 @@ except Exception as e:
     gee_aktif = False
     st.warning(f"⚠️ Koneksi GEE belum aktif di Streamlit Secrets ({e}). Hanya panel cuaca BMKG yang aktif.")
 
-# Fungsi helper untuk menambahkan layer GEE langsung ke peta Folium (Bebas error Python 3.14)
 def add_ee_layer(folium_map, ee_object, vis_params, name, show=True, opacity=1.0):
     try:
         if isinstance(ee_object, ee.FeatureCollection):
@@ -68,9 +67,10 @@ def add_ee_layer(folium_map, ee_object, vis_params, name, show=True, opacity=1.0
 # ==============================================================================
 LAT_LOKUS = 0.658942
 LON_LOKUS = 123.017057
-KODE_DESA_BMKG = "75.01.02.2007"  # Desa Dumati, Kec. Telaga Biru
+KODE_DESA_BMKG = "75.01.02.2007"
 KECAMATAN_PANTAU = ["Telaga Biru", "Limboto", "Tilango"]
 
+# Koordinat pendekatan lembah sungai utama (bisa diperbarui lewat fitur gambar di peta)
 DEFAULT_RIVER_COORDS = [
     [123.0188, 0.6638],
     [123.0181, 0.6615],
@@ -79,8 +79,21 @@ DEFAULT_RIVER_COORDS = [
     [123.0161, 0.6542]
 ]
 
+if "custom_river_coords" not in st.session_state:
+    st.session_state["custom_river_coords"] = DEFAULT_RIVER_COORDS
+
 with st.sidebar:
     st.header("⚙️ Parameter Sungai & Kajian")
+    sumber_alur = st.radio(
+        "Sumber Garis Alur Sungai:",
+        ["Otomatis Lembah Alami (MERIT Hydro)", "Gambar Manual di Peta / Default"],
+        index=0
+    )
+    if st.button("Reset Garis Gambar Manual"):
+        st.session_state["custom_river_coords"] = DEFAULT_RIVER_COORDS
+        st.rerun()
+
+    st.divider()
     st.caption("Sesuaikan dimensi palung sungai untuk perhitungan debit Manning:")
     b_width = st.number_input("Lebar Dasar Sungai (m)", min_value=1.0, max_value=50.0, value=4.0, step=0.5)
     h_bank = st.number_input("Tinggi Tebing Sungai (m)", min_value=0.5, max_value=10.0, value=1.2, step=0.1)
@@ -224,7 +237,6 @@ st.markdown(f"""
 # ==============================================================================
 m = folium.Map(location=[LAT_LOKUS, LON_LOKUS], zoom_start=15, tiles=None)
 
-# Basemap Satelit Esri World Imagery
 folium.TileLayer(
     tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
     attr="Esri WorldImagery",
@@ -233,10 +245,23 @@ folium.TileLayer(
     control=True
 ).add_to(m)
 
+# Tambahkan alat gambar garis sungai (Polyline) langsung di peta
+Draw(
+    export=False,
+    draw_options={
+        "polyline": {"shapeOptions": {"color": "#00ffff", "weight": 4}},
+        "polygon": False,
+        "rectangle": False,
+        "circle": False,
+        "marker": False,
+        "circlemarker": False
+    }
+).add_to(m)
+
+active_coords = st.session_state["custom_river_coords"]
+
 if gee_aktif:
     titik_lokus = ee.Geometry.Point([LON_LOKUS, LAT_LOKUS])
-    river_line = ee.Geometry.LineString(DEFAULT_RIVER_COORDS)
-    flood_corridor = river_line.buffer(300)
     roi_kajian = titik_lokus.buffer(1200)
 
     dem = (ee.ImageCollection("COPERNICUS/DEM/GLO30")
@@ -253,21 +278,46 @@ if gee_aktif:
         contours = ee.ImageCollection(lines.map(create_contour)).mosaic()
         add_ee_layer(m, contours, {"palette": ["#ffff00"]}, "Kontur Lembah Detail (Interval 2m)", show=True, opacity=0.5)
 
-    river_fc = ee.FeatureCollection([ee.Feature(river_line)])
-    river_raster = river_fc.reduceToImage(properties=[], reducer=ee.Reducer.countEvery()).unmask(0)
-    river_elev = dem.updateMask(river_raster.gt(0))
-    nearest_river_elev = river_elev.focalMean(radius=150, units="meters").unmask(dem)
-    local_hand = dem.subtract(nearest_river_elev).max(0).clip(flood_corridor)
+    # Ekstraksi jaringan sungai alami dari MERIT Hydro (akurasi aliran lembah)
+    merit = ee.Image("MERIT/Hydro/v1_0_1").clip(roi_kajian)
+    upa = merit.select("upa")  # Upstream drainage area (km2)
+    hand_merit = merit.select("hnd")  # Height Above Nearest Drainage (m)
+    natural_stream_mask = upa.gt(0.25)  # Jaringan alur sungai utama di lembah
+
+    if sumber_alur == "Otomatis Lembah Alami (MERIT Hydro)":
+        # Gunakan aliran alami MERIT Hydro yang mengikuti kelokan lembah sungai asli
+        stream_vectors = natural_stream_mask.selfMask().reduceToVectors(
+            geometry=roi_kajian,
+            scale=30,
+            geometryType="polygon",
+            eightConnected=True,
+            maxPixels=1e8
+        )
+        flood_corridor = stream_vectors.geometry().buffer(250)
+        local_hand = hand_merit.clip(flood_corridor)
+        riparian_geom = stream_vectors.geometry().buffer(15)
+        add_ee_layer(m, natural_stream_mask.selfMask(), {"palette": ["#00ffff"]}, "Alur Sungai Alami (MERIT Hydro)", show=True, opacity=0.9)
+    else:
+        # Gunakan garis manual yang digambar pengguna di peta
+        river_line = ee.Geometry.LineString(active_coords)
+        flood_corridor = river_line.buffer(300)
+        river_fc = ee.FeatureCollection([ee.Feature(river_line)])
+        river_raster = river_fc.reduceToImage(properties=[], reducer=ee.Reducer.countEvery()).unmask(0)
+        river_elev = dem.updateMask(river_raster.gt(0))
+        nearest_river_elev = river_elev.focalMean(radius=150, units="meters").unmask(dem)
+        local_hand = dem.subtract(nearest_river_elev).max(0).clip(flood_corridor)
+        riparian_geom = river_line.buffer(15)
+        add_ee_layer(m, river_fc, {"color": "#00ffff", "width": 3}, "Alur Sungai Kajian (Manual)", show=True)
 
     zone_high = local_hand.lte(1.5).selfMask()
     zone_med = local_hand.gt(1.5).And(local_hand.lte(3.0)).selfMask()
     zone_low = local_hand.gt(3.0).And(local_hand.lte(5.0)).selfMask()
-    riparian_buffer = ee.FeatureCollection([ee.Feature(river_line.buffer(15))])
+    riparian_buffer = ee.FeatureCollection([ee.Feature(riparian_geom)])
 
     buildings = ee.FeatureCollection("GOOGLE/Research/open-buildings/v3/polygons").filterBounds(flood_corridor)
     def check_flooded_building(feat):
         centroid = feat.geometry().centroid(1)
-        hand_at_bldg = local_hand.reduceRegion(ee.Reducer.first(), centroid, 10).get("DEM")
+        hand_at_bldg = local_hand.reduceRegion(ee.Reducer.first(), centroid, 10).get(local_hand.bandNames().get(0))
         return ee.Feature(centroid).set({"hand_m": hand_at_bldg})
 
     bldg_centroids = buildings.map(check_flooded_building).filter(ee.Filter.notNull(["hand_m"]))
@@ -277,7 +327,6 @@ if gee_aktif:
     add_ee_layer(m, zone_low, {"palette": ["#ffff00"]}, "Zona Banjir Ekstrem (3 - 5m)", show=level.startswith("AWAS"), opacity=0.45)
     add_ee_layer(m, zone_med, {"palette": ["#ff8800"]}, "Zona Banjir Sedang (1.5 - 3m)", show=(not level.startswith("AMAN")), opacity=0.55)
     add_ee_layer(m, zone_high, {"palette": ["#ff0000"]}, "Zona Bahaya Tinggi (0 - 1.5m)", show=True, opacity=0.65)
-    add_ee_layer(m, river_fc, {"color": "#00ffff", "width": 3}, "Alur Sungai Kajian", show=True)
     add_ee_layer(m, impacted_buildings, {"color": "#ff00ff", "pointSize": 4}, "Titik Bangunan Zona Rawan (<2.5m)", show=True)
 
     if not level.startswith("AMAN"):
@@ -298,7 +347,6 @@ if gee_aktif:
         show=True
     )
 
-# Marker titik pusat lokus
 folium.CircleMarker(
     location=[LAT_LOKUS, LON_LOKUS],
     radius=7,
@@ -311,7 +359,18 @@ folium.CircleMarker(
 ).add_to(m)
 
 folium.LayerControl(collapsed=False).add_to(m)
-st_folium(m, width=None, height=600, returned_objects=[])
+map_output = st_folium(m, width=None, height=600, returned_objects=["all_drawings"])
+
+# Tangkap garis baru jika pengguna menggambar polyline di peta
+if map_output and map_output.get("all_drawings"):
+    drawings = map_output["all_drawings"]
+    if len(drawings) > 0:
+        last_geom = drawings[-1].get("geometry", {})
+        if last_geom.get("type") == "LineString":
+            new_coords = last_geom.get("coordinates", [])
+            if len(new_coords) >= 2 and new_coords != st.session_state["custom_river_coords"]:
+                st.session_state["custom_river_coords"] = new_coords
+                st.rerun()
 
 # ==============================================================================
 # 7. PANEL ANALISIS HIDROLOGI MANNING & SIMULASI DEBIT
@@ -321,8 +380,9 @@ if gee_aktif and tampilkan_hidrologi:
     st.subheader("📊 Analisis Kapasitas Palung Sungai & Simulasi Luapan")
 
     @st.cache_data(ttl=3600)
-    def hitung_hidrologi(b_w, h_b, n_man):
-        r_line = ee.Geometry.LineString(DEFAULT_RIVER_COORDS)
+    def hitung_hidrologi(b_w, h_b, n_man, coords_tuple):
+        coords = list(coords_tuple)
+        r_line = ee.Geometry.LineString(coords)
         catchment = r_line.buffer(500)
         dem_c = ee.ImageCollection("COPERNICUS/DEM/GLO30").select("DEM").mosaic().resample("bicubic").clip(catchment)
         lulc = ee.ImageCollection("ESA/WorldCover/v200").first().clip(catchment)
@@ -340,7 +400,6 @@ if gee_aktif and tampilkan_hidrologi:
         pct_built = (built_m2 / total_m2) * 100
         c_runoff = ((pct_forest * 0.25) + (pct_open * 0.55) + (pct_built * 0.85) + ((100 - pct_forest - pct_open - pct_built) * 0.45)) / 100
 
-        coords = DEFAULT_RIVER_COORDS
         L_m = r_line.length(maxError=1).getInfo()
         elev_start = dem_c.reduceRegion(ee.Reducer.first(), ee.Geometry.Point(coords[0]), 10).get("DEM").getInfo() or 100
         elev_end = dem_c.reduceRegion(ee.Reducer.first(), ee.Geometry.Point(coords[-1]), 10).get("DEM").getInfo() or 90
@@ -383,7 +442,7 @@ if gee_aktif and tampilkan_hidrologi:
         }
 
     with st.spinner("Menghitung parameter hidrologi DAS & kapasitas palung..."):
-        hidro = hitung_hidrologi(b_width, h_bank, n_manning)
+        hidro = hitung_hidrologi(b_width, h_bank, n_manning, tuple(tuple(c) for c in active_coords))
 
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Kapasitas Palung (Q_max)", f"{hidro['Q_kap']:.2f} m³/dtk")
