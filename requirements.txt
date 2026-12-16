@@ -5,3 +5,7 @@ earthengine-api
 folium
 requests
 pandas
+matplotlib
+numpy
+geopandas
+shapely
