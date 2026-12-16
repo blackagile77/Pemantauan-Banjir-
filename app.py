@@ -262,7 +262,10 @@ active_coords = st.session_state["custom_river_coords"]
 
 if gee_aktif:
     titik_lokus = ee.Geometry.Point([LON_LOKUS, LAT_LOKUS])
-    roi_kajian = titik_lokus.buffer(1200)
+    river_line = ee.Geometry.LineString(active_coords)
+
+    # Perluas ROI kajian otomatis mengikuti seluruh panjang garis sungai + 800m
+    roi_kajian = river_line.buffer(800).union(titik_lokus.buffer(1200))
 
     dem = (ee.ImageCollection("COPERNICUS/DEM/GLO30")
            .select("DEM")
@@ -278,14 +281,12 @@ if gee_aktif:
         contours = ee.ImageCollection(lines.map(create_contour)).mosaic()
         add_ee_layer(m, contours, {"palette": ["#ffff00"]}, "Kontur Lembah Detail (Interval 2m)", show=True, opacity=0.5)
 
-    # Ekstraksi jaringan sungai alami dari MERIT Hydro (akurasi aliran lembah)
-    merit = ee.Image("MERIT/Hydro/v1_0_1").clip(roi_kajian)
-    upa = merit.select("upa")  # Upstream drainage area (km2)
-    hand_merit = merit.select("hnd")  # Height Above Nearest Drainage (m)
-    natural_stream_mask = upa.gt(0.25)  # Jaringan alur sungai utama di lembah
-
     if sumber_alur == "Otomatis Lembah Alami (MERIT Hydro)":
-        # Gunakan aliran alami MERIT Hydro yang mengikuti kelokan lembah sungai asli
+        merit = ee.Image("MERIT/Hydro/v1_0_1").clip(roi_kajian)
+        upa = merit.select("upa")
+        hand_merit = merit.select("hnd")
+        natural_stream_mask = upa.gt(0.25)
+
         stream_vectors = natural_stream_mask.selfMask().reduceToVectors(
             geometry=roi_kajian,
             scale=30,
@@ -298,8 +299,6 @@ if gee_aktif:
         riparian_geom = stream_vectors.geometry().buffer(15)
         add_ee_layer(m, natural_stream_mask.selfMask(), {"palette": ["#00ffff"]}, "Alur Sungai Alami (MERIT Hydro)", show=True, opacity=0.9)
     else:
-        # Gunakan garis manual yang digambar pengguna di peta
-        river_line = ee.Geometry.LineString(active_coords)
         flood_corridor = river_line.buffer(300)
         river_fc = ee.FeatureCollection([ee.Feature(river_line)])
         river_raster = river_fc.reduceToImage(properties=[], reducer=ee.Reducer.countEvery()).unmask(0)
@@ -359,19 +358,22 @@ folium.CircleMarker(
 ).add_to(m)
 
 folium.LayerControl(collapsed=False).add_to(m)
-map_output = st_folium(m, width=None, height=600, returned_objects=["all_drawings"])
+map_output = st_folium(m, width=None, height=600, returned_objects=["last_active_drawing"])
 
-# Tangkap garis baru jika pengguna menggambar polyline di peta
-if map_output and map_output.get("all_drawings"):
-    drawings = map_output["all_drawings"]
-    if len(drawings) > 0:
-        last_geom = drawings[-1].get("geometry", {})
-        if last_geom.get("type") == "LineString":
-            new_coords = last_geom.get("coordinates", [])
-            if len(new_coords) >= 2 and new_coords != st.session_state["custom_river_coords"]:
-                st.session_state["custom_river_coords"] = new_coords
-                st.rerun()
+# Tangkap garis aktif terbaru yang baru selesai digambar (klik Finish)
+if map_output and map_output.get("last_active_drawing"):
+    last_geom = map_output["last_active_drawing"].get("geometry", {})
+    if last_geom.get("type") == "LineString":
+        new_coords = last_geom.get("coordinates", [])
+        if len(new_coords) >= 2 and new_coords != st.session_state["custom_river_coords"]:
+            st.session_state["custom_river_coords"] = new_coords
+            st.rerun()
 
+# Tampilkan koordinat aktif di sidebar agar bisa disalin permanen ke kode
+with st.sidebar:
+    with st.expander("📋 Koordinat Sungai Aktif (Simpan Permanen)"):
+        st.code(json.dumps(st.session_state["custom_river_coords"]), language="json")
+        
 # ==============================================================================
 # 7. PANEL ANALISIS HIDROLOGI MANNING & SIMULASI DEBIT
 # ==============================================================================
