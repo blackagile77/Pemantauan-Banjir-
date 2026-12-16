@@ -70,7 +70,6 @@ LON_LOKUS = 123.017057
 KODE_DESA_BMKG = "75.01.02.2007"
 KECAMATAN_PANTAU = ["Telaga Biru", "Limboto", "Tilango"]
 
-# Koordinat alur sungai berkelok Desa Dumati - Telaga Biru (menggantikan 5 titik lurus lama)
 DEFAULT_RIVER_COORDS = [
     [123.0226, 0.6712],
     [123.0218, 0.6695],
@@ -90,8 +89,11 @@ DEFAULT_RIVER_COORDS = [
 if "custom_river_coords" not in st.session_state:
     st.session_state["custom_river_coords"] = DEFAULT_RIVER_COORDS
 
+if "draw_version" not in st.session_state:
+    st.session_state["draw_version"] = 0
+
 if "sumber_alur_radio" not in st.session_state:
-    st.session_state["sumber_alur_radio"] = "Otomatis Lembah Alami (MERIT Hydro)"
+    st.session_state["sumber_alur_radio"] = "Gambar Manual di Peta / Default"
 
 with st.sidebar:
     st.header("⚙️ Parameter Sungai & Kajian")
@@ -100,8 +102,9 @@ with st.sidebar:
         ["Otomatis Lembah Alami (MERIT Hydro)", "Gambar Manual di Peta / Default"],
         key="sumber_alur_radio"
     )
-    if st.button("Reset Garis Gambar Manual"):
+    if st.button("Reset ke Garis Default"):
         st.session_state["custom_river_coords"] = DEFAULT_RIVER_COORDS
+        st.session_state["draw_version"] += 1
         st.rerun()
 
     st.divider()
@@ -256,9 +259,10 @@ folium.TileLayer(
     control=True
 ).add_to(m)
 
-# Tambahkan alat gambar garis sungai (Polyline) langsung di peta
+# Alat gambar Polyline (edit & delete dinonaktifkan agar langsung mengganti garis saat Finish)
 Draw(
     export=False,
+    edit_options={"edit": False, "remove": False},
     draw_options={
         "polyline": {"shapeOptions": {"color": "#00ffff", "weight": 4}},
         "polygon": False,
@@ -275,7 +279,6 @@ if gee_aktif:
     titik_lokus = ee.Geometry.Point([LON_LOKUS, LAT_LOKUS])
     river_line = ee.Geometry.LineString(active_coords)
 
-    # Perluas ROI kajian otomatis mengikuti seluruh panjang garis sungai + 800m
     roi_kajian = river_line.buffer(800).union(titik_lokus.buffer(1200))
 
     dem = (ee.ImageCollection("COPERNICUS/DEM/GLO30")
@@ -317,7 +320,7 @@ if gee_aktif:
         nearest_river_elev = river_elev.focalMean(radius=150, units="meters").unmask(dem)
         local_hand = dem.subtract(nearest_river_elev).max(0).clip(flood_corridor)
         riparian_geom = river_line.buffer(15)
-        add_ee_layer(m, river_fc, {"color": "#00ffff", "width": 3}, "Alur Sungai Kajian (Manual)", show=True)
+        add_ee_layer(m, river_fc, {"color": "#00ffff", "width": 4}, "Alur Sungai Kajian (Aktif)", show=True)
 
     zone_high = local_hand.lte(1.5).selfMask()
     zone_med = local_hand.gt(1.5).And(local_hand.lte(3.0)).selfMask()
@@ -370,17 +373,16 @@ folium.CircleMarker(
 
 folium.LayerControl(collapsed=False).add_to(m)
 
-# Key dinamis memastikan coretan gambar lama bersih otomatis saat garis baru selesai dibuat
-map_key = f"peta_banjir_{len(active_coords)}_{round(active_coords[0][0], 5)}_{round(active_coords[-1][1], 5)}"
+# Gunakan draw_version di key agar setiap garis baru me-reset komponen peta 100% bersih
 map_output = st_folium(
     m,
     width=None,
     height=600,
-    key=map_key,
+    key=f"peta_banjir_v{st.session_state['draw_version']}",
     returned_objects=["all_drawings", "last_active_drawing"]
 )
 
-# Tangkap garis baru baik dari last_active_drawing maupun all_drawings
+# Tangkap garis baru & ganti total garis lama
 drawn_coords = None
 if map_output:
     last_draw = map_output.get("last_active_drawing")
@@ -394,10 +396,10 @@ if map_output:
 
 if drawn_coords and len(drawn_coords) >= 2 and drawn_coords != st.session_state["custom_river_coords"]:
     st.session_state["custom_river_coords"] = drawn_coords
+    st.session_state["draw_version"] += 1
     st.session_state["sumber_alur_radio"] = "Gambar Manual di Peta / Default"
     st.rerun()
 
-# Tampilkan koordinat aktif di sidebar agar bisa disalin permanen ke kode
 with st.sidebar:
     with st.expander("📋 Koordinat Sungai Aktif (Simpan Permanen)"):
         st.code(json.dumps(st.session_state["custom_river_coords"]), language="json")
