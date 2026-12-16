@@ -1,0 +1,8 @@
+streamlit
+streamlit-autorefresh
+geemap
+earthengine-api
+folium
+requests
+pandas
+matplotlib
