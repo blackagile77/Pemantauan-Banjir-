@@ -1,14 +1,18 @@
 import json
 import requests
+import tempfile
+import zipfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
 import ee
 import folium
 from folium.plugins import Draw
+import geopandas as gpd
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from shapely.ops import linemerge
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 from streamlit_folium import st_folium
@@ -101,6 +105,27 @@ if "sumber_alur_radio" not in st.session_state:
 if "selected_bldg" not in st.session_state:
     st.session_state["selected_bldg"] = None
 
+def baca_shp_sungai_zip(uploaded_zip):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with zipfile.ZipFile(uploaded_zip, "r") as z:
+            z.extractall(tmpdir)
+        gdf = gpd.read_file(tmpdir)
+        if gdf.empty:
+            return None
+        if gdf.crs is not None and gdf.crs.to_epsg() != 4326:
+            gdf = gdf.to_crs(epsg=4326)
+        geom_union = gdf.geometry.unary_union
+        if geom_union.geom_type == "MultiLineString":
+            merged = linemerge(geom_union)
+            if merged.geom_type == "LineString":
+                geom_union = merged
+            else:
+                geom_union = max(merged.geoms, key=lambda g: g.length)
+        if geom_union.geom_type == "LineString":
+            coords = [[round(c[0], 6), round(c[1], 6)] for c in geom_union.coords]
+            return coords
+    return None
+
 with st.sidebar:
     st.header("⚙️ Parameter Sungai & Kajian")
     sumber_alur = st.radio(
@@ -108,8 +133,30 @@ with st.sidebar:
         ["Otomatis Lembah Alami (MERIT Hydro)", "Gambar Manual di Peta / Default"],
         key="sumber_alur_radio"
     )
+
+    uploaded_shp = st.file_uploader(
+        "📂 Unggah SHP Sungai (.zip berisi .shp, .shx, .dbf, .prj):",
+        type=["zip"],
+        help="Kompres file .shp, .shx, .dbf, dan .prj sungai Anda menjadi satu file .zip lalu unggah di sini."
+    )
+    if uploaded_shp is not None:
+        if st.session_state.get("last_uploaded_shp") != uploaded_shp.name:
+            try:
+                shp_coords = baca_shp_sungai_zip(uploaded_shp)
+                if shp_coords and len(shp_coords) >= 2:
+                    st.session_state["custom_river_coords"] = shp_coords
+                    st.session_state["last_uploaded_shp"] = uploaded_shp.name
+                    st.session_state["selected_bldg"] = None
+                    st.session_state["draw_version"] += 1
+                    st.rerun()
+                else:
+                    st.error("File SHP tidak mengandung geometri garis (LineString) yang valid.")
+            except Exception as err:
+                st.error(f"Gagal membaca file SHP: {err}")
+
     if st.button("Reset ke Garis Default"):
         st.session_state["custom_river_coords"] = DEFAULT_RIVER_COORDS
+        st.session_state["last_uploaded_shp"] = None
         st.session_state["selected_bldg"] = None
         st.session_state["draw_version"] += 1
         st.rerun()
@@ -181,8 +228,6 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
                         continue
                     tp_3h = float(s.get("tp", 0.0))
                     desc_cuaca = s.get("weather_desc", "-")
-                    # Konversi akumulasi 3 jam ke intensitas puncak efektif (mm/jam)
-                    # Faktor distribusi hujan konvektif tropis: puncak 1 jam ~ 65% dari total 3 jam
                     intensitas_jam = round(tp_3h * 0.65, 2)
                     if "lebat" in desc_cuaca.lower() or "petir" in desc_cuaca.lower():
                         intensitas_jam = max(intensitas_jam, 22.0)
@@ -413,7 +458,6 @@ if status["curah_hujan_mm"] is None:
     status["sumber_data"] = "Satelit JAXA GSMaP (Akumulasi 24 Jam di ROI)"
     status["kondisi_cuaca"] = "Pemantauan Radar/Satelit"
 
-# Bangun daftar slot waktu prakiraan (gabungkan BMKG + mode simulasi jika dipilih)
 forecast_list = list(status["forecast_slots"])
 if not forecast_list:
     base_dt = status["now_dt"].replace(minute=0, second=0, microsecond=0)
@@ -445,7 +489,6 @@ elif mode_simulasi == "Simulasi AWAS (Prediksi Hujan Ekstrem 55 mm/jam)":
     forecast_list[0]["tp_3jam_mm"] = 85.0
     forecast_list[0]["cuaca"] = "Hujan Petir Ekstrem (Simulasi)"
 elif status["nowcast_aktif"]:
-    # Jika BMKG merilis Nowcast aktif saat ini, slot terdekat diproyeksikan minimal 35 mm/jam
     forecast_list[0]["intensitas_mm_jam"] = max(forecast_list[0]["intensitas_mm_jam"], 35.0)
     forecast_list[0]["cuaca"] = "Nowcast Hujan Lebat BMKG"
 
@@ -459,7 +502,6 @@ if gee_aktif:
             tuple(tuple(c) for c in active_coords)
         )
 
-# Kalkulasi Prediksi Jam & Menit Luapan per Slot BMKG
 prediksi_slot_rows = []
 slot_meluap_pertama = None
 puncak_muka_air_m = 0.0
@@ -467,7 +509,7 @@ waktu_puncak_banjir = "-"
 
 if bws is not None:
     tc_menit = max(bws["tc_min"], 10.0)
-    tp_menit = 0.6 * tc_menit  # Waktu naik menuju puncak debit (time to peak)
+    tp_menit = 0.6 * tc_menit
 
     for sl in forecast_list:
         i_jam = sl["intensitas_mm_jam"]
@@ -475,7 +517,6 @@ if bws is not None:
         q_luap = max(0.0, q_limp - bws["Q_kap"])
         h_luap_m = 0.0 if q_luap == 0 else round((q_luap / (40.0 * 1.2)) ** 0.6, 2)
 
-        # Hitung jam & menit mulai meluap jika debit melampaui kapasitas palung
         if q_luap > 0:
             rasio_ambang = min(0.95, bws["Q_kap"] / max(q_limp, 0.01))
             menit_mulai_luap = int(round(tp_menit * rasio_ambang))
@@ -513,14 +554,12 @@ if bws is not None:
             "Status": status_slot
         })
 
-    # Tambahkan kolom prediksi waktu mulai tergenang untuk setiap bangunan di tabel
     if not bws["df_bldg"].empty:
         est_waktu_list = []
         est_tinggi_cm_list = []
         for _, row_b in bws["df_bldg"].iterrows():
             elev_b = row_b["Elevasi dari Air (m)"]
             if slot_meluap_pertama is not None and puncak_muka_air_m >= elev_b:
-                # Interpolasi menit dari saat mulai meluap hingga mencapai elevasi bangunan
                 proporsi_tinggi = min(1.0, elev_b / max(puncak_muka_air_m, 0.01))
                 tambahan_menit = int(round((slot_meluap_pertama["tp_menit"] * 0.5) * proporsi_tinggi))
                 waktu_kena = slot_meluap_pertama["dt_mulai"] + timedelta(minutes=tambahan_menit)
@@ -600,7 +639,9 @@ if sel_bldg:
         st.session_state["selected_bldg"] = None
         st.rerun()
 else:
-    map_center = [LAT_LOKUS, LON_LOKUS]
+    # Otomatis pusatkan peta ke tengah garis sungai aktif (baik default, gambar manual, maupun SHP)
+    mid_idx = len(active_coords) // 2
+    map_center = [active_coords[mid_idx][1], active_coords[mid_idx][0]]
     map_zoom = 15
 
 m = folium.Map(location=map_center, zoom_start=map_zoom, tiles=None)
