@@ -82,12 +82,15 @@ DEFAULT_RIVER_COORDS = [
 if "custom_river_coords" not in st.session_state:
     st.session_state["custom_river_coords"] = DEFAULT_RIVER_COORDS
 
+if "sumber_alur_radio" not in st.session_state:
+    st.session_state["sumber_alur_radio"] = "Otomatis Lembah Alami (MERIT Hydro)"
+
 with st.sidebar:
     st.header("⚙️ Parameter Sungai & Kajian")
     sumber_alur = st.radio(
         "Sumber Garis Alur Sungai:",
         ["Otomatis Lembah Alami (MERIT Hydro)", "Gambar Manual di Peta / Default"],
-        index=0
+        key="sumber_alur_radio"
     )
     if st.button("Reset Garis Gambar Manual"):
         st.session_state["custom_river_coords"] = DEFAULT_RIVER_COORDS
@@ -358,7 +361,10 @@ folium.CircleMarker(
 ).add_to(m)
 
 folium.LayerControl(collapsed=False).add_to(m)
-map_output = st_folium(m, width=None, height=600, returned_objects=["last_active_drawing"])
+
+# Key dinamis memastikan coretan gambar lama bersih otomatis saat garis baru selesai dibuat
+map_key = f"peta_banjir_{len(active_coords)}_{round(active_coords[0][0], 5)}_{round(active_coords[-1][1], 5)}"
+map_output = st_folium(m, width=None, height=600, key=map_key, returned_objects=["last_active_drawing"])
 
 # Tangkap garis aktif terbaru yang baru selesai digambar (klik Finish)
 if map_output and map_output.get("last_active_drawing"):
@@ -367,13 +373,14 @@ if map_output and map_output.get("last_active_drawing"):
         new_coords = last_geom.get("coordinates", [])
         if len(new_coords) >= 2 and new_coords != st.session_state["custom_river_coords"]:
             st.session_state["custom_river_coords"] = new_coords
+            st.session_state["sumber_alur_radio"] = "Gambar Manual di Peta / Default"
             st.rerun()
 
 # Tampilkan koordinat aktif di sidebar agar bisa disalin permanen ke kode
 with st.sidebar:
     with st.expander("📋 Koordinat Sungai Aktif (Simpan Permanen)"):
         st.code(json.dumps(st.session_state["custom_river_coords"]), language="json")
-        
+
 # ==============================================================================
 # 7. PANEL ANALISIS HIDROLOGI MANNING & SIMULASI DEBIT
 # ==============================================================================
@@ -398,58 +405,4 @@ if gee_aktif and tampilkan_hidrologi:
         built_m2 = area_img.updateMask(lulc.eq(50)).reduceRegion(ee.Reducer.sum(), catchment, 10).get("area").getInfo() or 0.0
 
         pct_forest = (forest_m2 / total_m2) * 100
-        pct_open = (open_m2 / total_m2) * 100
-        pct_built = (built_m2 / total_m2) * 100
-        c_runoff = ((pct_forest * 0.25) + (pct_open * 0.55) + (pct_built * 0.85) + ((100 - pct_forest - pct_open - pct_built) * 0.45)) / 100
-
-        L_m = r_line.length(maxError=1).getInfo()
-        elev_start = dem_c.reduceRegion(ee.Reducer.first(), ee.Geometry.Point(coords[0]), 10).get("DEM").getInfo() or 100
-        elev_end = dem_c.reduceRegion(ee.Reducer.first(), ee.Geometry.Point(coords[-1]), 10).get("DEM").getInfo() or 90
-        H_m = max(abs(elev_start - elev_end), 1.0)
-        S_slope = H_m / L_m
-        tc_min = 0.0195 * (L_m ** 0.77) * (S_slope ** -0.385)
-
-        A_ch = b_w * h_b
-        P_wet = b_w + (2 * h_b)
-        R_hyd = A_ch / P_wet
-        Q_kap = (1.0 / n_man) * A_ch * (R_hyd ** (2 / 3)) * (S_slope ** 0.5)
-        I_meluap = Q_kap / (0.00278 * c_runoff * area_ha)
-
-        skenario = [
-            ("Hujan Sedang (15 mm/jam)", 15.0),
-            ("Hujan Lebat (30 mm/jam)", 30.0),
-            ("Hujan Sangat Lebat (50 mm/jam)", 50.0),
-            ("Hujan Badai Ekstrem (80 mm/jam)", 80.0)
-        ]
-        rows = []
-        for nama, intensitas in skenario:
-            Q_limp = 0.00278 * c_runoff * intensitas * area_ha
-            Q_luap = max(0.0, Q_limp - Q_kap)
-            tinggi_gen = 0.0 if Q_luap == 0 else (Q_luap / (40.0 * 1.2)) ** 0.6
-            ket = "AMAN (Tertampung di palung)" if Q_luap == 0 else ("BANJIR MERENDAM RUMAH" if tinggi_gen >= 0.8 else "WASPADA (Meluap ke bantaran)")
-            rows.append({
-                "Skenario Hujan": nama,
-                "Debit Limpasan (m³/dtk)": round(Q_limp, 2),
-                "Debit Meluap (m³/dtk)": round(Q_luap, 2),
-                "Tinggi Luapan (m)": round(tinggi_gen, 2),
-                "Status Dampak": ket
-            })
-
-        return {
-            "c_runoff": c_runoff,
-            "tc_min": tc_min,
-            "Q_kap": Q_kap,
-            "I_meluap": I_meluap,
-            "df_sim": pd.DataFrame(rows)
-        }
-
-    with st.spinner("Menghitung parameter hidrologi DAS & kapasitas palung..."):
-        hidro = hitung_hidrologi(b_width, h_bank, n_manning, tuple(tuple(c) for c in active_coords))
-
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Kapasitas Palung (Q_max)", f"{hidro['Q_kap']:.2f} m³/dtk")
-    col2.metric("Ambang Hujan Meluap", f"{hidro['I_meluap']:.1f} mm/jam")
-    col3.metric("Waktu Konsentrasi (Tc)", f"{hidro['tc_min']:.1f} menit")
-    col4.metric("Koefisien Limpasan (C)", f"{hidro['c_runoff']:.2f}")
-
-    st.dataframe(hidro["df_sim"], use_container_width=True, hide_index=True)
+        pct_open = (open_m2 / total_m2) *
