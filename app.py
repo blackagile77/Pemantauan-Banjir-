@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 import ee
 import folium
 from folium.plugins import Draw
+import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
@@ -15,7 +17,7 @@ from streamlit_folium import st_folium
 # 1. KONFIGURASI HALAMAN & AUTO-REFRESH (SETIAP 5 MENIT)
 # ==============================================================================
 st.set_page_config(
-    page_title="Pemantauan Banjir Real-Time - Sungai KPS Telaga Biru",
+    page_title="Sistem Pendukung Keputusan Banjir & Sungai - BWS",
     page_icon="🌊",
     layout="wide"
 )
@@ -108,18 +110,25 @@ with st.sidebar:
         st.rerun()
 
     st.divider()
-    st.caption("Sesuaikan dimensi palung sungai untuk perhitungan debit Manning:")
-    b_width = st.number_input("Lebar Dasar Sungai (m)", min_value=1.0, max_value=50.0, value=4.0, step=0.5)
-    h_bank = st.number_input("Tinggi Tebing Sungai (m)", min_value=0.5, max_value=10.0, value=1.2, step=0.1)
-    n_manning = st.number_input("Kekasaran Manning (n)", min_value=0.015, max_value=0.150, value=0.045, step=0.005, format="%.3f")
-    
+    st.subheader("📐 Dimensi Palung Eksisting")
+    b_width = st.number_input("Lebar Dasar Eksisting (m)", min_value=1.0, max_value=50.0, value=4.0, step=0.5)
+    h_bank = st.number_input("Tinggi Tebing Eksisting (m)", min_value=0.5, max_value=10.0, value=1.2, step=0.1)
+    n_manning = st.number_input("Kekasaran Manning Eksisting (n)", min_value=0.015, max_value=0.150, value=0.045, step=0.005, format="%.3f")
+
+    st.divider()
+    st.subheader("🏗️ Simulasi Desain Konstruksi BWS")
+    st.caption("Uji kelayakan normalisasi palung & tanggul:")
+    b_desain = st.number_input("Lebar Rencana Normalisasi (m)", min_value=1.0, max_value=60.0, value=6.0, step=0.5)
+    h_tanggul = st.number_input("Penambahan Tinggi Tanggul (m)", min_value=0.0, max_value=5.0, value=1.0, step=0.2)
+    n_desain = st.number_input("Kekasaran Beton / Pasangan Batu (n)", min_value=0.012, max_value=0.050, value=0.025, step=0.002, format="%.3f")
+
     st.divider()
     mode_simulasi = st.selectbox(
         "Mode Uji Peringatan Banjir:",
         ["Real-Time Otomatis (BMKG / Satelit)", "Simulasi WASPADA (Hujan 15 mm)", "Simulasi AWAS (Hujan Ekstrem 45 mm)"]
     )
     tampilkan_kontur = st.checkbox("Tampilkan Kontur Lembah 2m", value=True)
-    tampilkan_hidrologi = st.checkbox("Tampilkan Tabel Hidrologi & Simulasi Debit", value=True)
+    tampilkan_hidrologi = st.checkbox("Tampilkan Analisis Teknis & Grafik BWS", value=True)
 
 # ==============================================================================
 # 4. FUNGSI PENARIKAN DATA REAL-TIME BMKG & SATELIT GEE
@@ -233,7 +242,7 @@ else:
 st.markdown(f"""
 <div style="background-color:{bg_color}; border-left: 6px solid {border_color}; padding: 16px 20px; border-radius: 8px; color: #ffffff; margin-bottom: 14px;">
     <div style="display: flex; justify-content: space-between; align-items: center;">
-        <span style="font-size: 12px; letter-spacing: 1px; color: #cccccc;">● LIVE DASHBOARD PEMANTAUAN BANJIR (AUTO-REFRESH 5 MENIT)</span>
+        <span style="font-size: 12px; letter-spacing: 1px; color: #cccccc;">● SISTEM MONITORING HIDROLOGI & EARLY WARNING SUNGAI (AUTO-REFRESH 5 MENIT)</span>
         <span style="font-size: 12px; background: rgba(255,255,255,0.15); padding: 3px 10px; border-radius: 4px;">Update: {status['waktu_cek']}</span>
     </div>
     <h2 style="margin: 8px 0 4px 0; color: {border_color};">{level}</h2>
@@ -259,7 +268,6 @@ folium.TileLayer(
     control=True
 ).add_to(m)
 
-# Alat gambar Polyline (edit & delete dinonaktifkan agar langsung mengganti garis saat Finish)
 Draw(
     export=False,
     edit_options={"edit": False, "remove": False},
@@ -282,203 +290,3 @@ if gee_aktif:
     roi_kajian = river_line.buffer(800).union(titik_lokus.buffer(1200))
 
     dem = (ee.ImageCollection("COPERNICUS/DEM/GLO30")
-           .select("DEM")
-           .mosaic()
-           .resample("bicubic")
-           .clip(roi_kajian))
-
-    if tampilkan_kontur:
-        lines = ee.List.sequence(0, 500, 2)
-        def create_contour(elev):
-            elev = ee.Number(elev)
-            return dem.subtract(elev).zeroCrossing().multiply(elev).selfMask()
-        contours = ee.ImageCollection(lines.map(create_contour)).mosaic()
-        add_ee_layer(m, contours, {"palette": ["#ffff00"]}, "Kontur Lembah Detail (Interval 2m)", show=True, opacity=0.5)
-
-    if sumber_alur == "Otomatis Lembah Alami (MERIT Hydro)":
-        merit = ee.Image("MERIT/Hydro/v1_0_1").clip(roi_kajian)
-        upa = merit.select("upa")
-        hand_merit = merit.select("hnd")
-        natural_stream_mask = upa.gt(0.25)
-
-        stream_vectors = natural_stream_mask.selfMask().reduceToVectors(
-            geometry=roi_kajian,
-            scale=30,
-            geometryType="polygon",
-            eightConnected=True,
-            maxPixels=1e8
-        )
-        flood_corridor = stream_vectors.geometry().buffer(250)
-        local_hand = hand_merit.clip(flood_corridor)
-        riparian_geom = stream_vectors.geometry().buffer(15)
-        add_ee_layer(m, natural_stream_mask.selfMask(), {"palette": ["#00ffff"]}, "Alur Sungai Alami (MERIT Hydro)", show=True, opacity=0.9)
-    else:
-        flood_corridor = river_line.buffer(300)
-        river_fc = ee.FeatureCollection([ee.Feature(river_line)])
-        river_raster = river_fc.reduceToImage(properties=[], reducer=ee.Reducer.countEvery()).unmask(0)
-        river_elev = dem.updateMask(river_raster.gt(0))
-        nearest_river_elev = river_elev.focalMean(radius=150, units="meters").unmask(dem)
-        local_hand = dem.subtract(nearest_river_elev).max(0).clip(flood_corridor)
-        riparian_geom = river_line.buffer(15)
-        add_ee_layer(m, river_fc, {"color": "#00ffff", "width": 4}, "Alur Sungai Kajian (Aktif)", show=True)
-
-    zone_high = local_hand.lte(1.5).selfMask()
-    zone_med = local_hand.gt(1.5).And(local_hand.lte(3.0)).selfMask()
-    zone_low = local_hand.gt(3.0).And(local_hand.lte(5.0)).selfMask()
-    riparian_buffer = ee.FeatureCollection([ee.Feature(riparian_geom)])
-
-    buildings = ee.FeatureCollection("GOOGLE/Research/open-buildings/v3/polygons").filterBounds(flood_corridor)
-    def check_flooded_building(feat):
-        centroid = feat.geometry().centroid(1)
-        hand_at_bldg = local_hand.reduceRegion(ee.Reducer.first(), centroid, 10).get(local_hand.bandNames().get(0))
-        return ee.Feature(centroid).set({"hand_m": hand_at_bldg})
-
-    bldg_centroids = buildings.map(check_flooded_building).filter(ee.Filter.notNull(["hand_m"]))
-    impacted_buildings = bldg_centroids.filter(ee.Filter.lte("hand_m", 2.5))
-
-    add_ee_layer(m, riparian_buffer, {"color": "#ffff00", "fillColor": "#ffff0044"}, "Zona Bantaran / Koridor Sungai (15m)", show=True, opacity=0.4)
-    add_ee_layer(m, zone_low, {"palette": ["#ffff00"]}, "Zona Banjir Ekstrem (3 - 5m)", show=level.startswith("AWAS"), opacity=0.45)
-    add_ee_layer(m, zone_med, {"palette": ["#ff8800"]}, "Zona Banjir Sedang (1.5 - 3m)", show=(not level.startswith("AMAN")), opacity=0.55)
-    add_ee_layer(m, zone_high, {"palette": ["#ff0000"]}, "Zona Bahaya Tinggi (0 - 1.5m)", show=True, opacity=0.65)
-    add_ee_layer(m, impacted_buildings, {"color": "#ff00ff", "pointSize": 4}, "Titik Bangunan Zona Rawan (<2.5m)", show=True)
-
-    if not level.startswith("AMAN"):
-        add_ee_layer(
-            m,
-            impacted_buildings,
-            {"color": "yellow", "fillColor": "red", "pointSize": 7, "width": 2},
-            "ALERT: Bangunan Terdampak Aktif",
-            show=True
-        )
-
-    fc_monitor = ee.FeatureCollection([ee.Feature(titik_lokus)])
-    add_ee_layer(
-        m,
-        fc_monitor,
-        {"color": "white", "fillColor": warna_pin, "pointSize": 10, "width": 2},
-        f"Monitor Real-Time ({level.split()[0]} - {hujan} mm)",
-        show=True
-    )
-
-folium.CircleMarker(
-    location=[LAT_LOKUS, LON_LOKUS],
-    radius=7,
-    color="white",
-    weight=2,
-    fill=True,
-    fill_color=border_color,
-    fill_opacity=0.9,
-    popup=f"<b>Lokus Pantau</b><br>Status: {level}<br>Hujan: {hujan} mm"
-).add_to(m)
-
-folium.LayerControl(collapsed=False).add_to(m)
-
-# Gunakan draw_version di key agar setiap garis baru me-reset komponen peta 100% bersih
-map_output = st_folium(
-    m,
-    width=None,
-    height=600,
-    key=f"peta_banjir_v{st.session_state['draw_version']}",
-    returned_objects=["all_drawings", "last_active_drawing"]
-)
-
-# Tangkap garis baru & ganti total garis lama
-drawn_coords = None
-if map_output:
-    last_draw = map_output.get("last_active_drawing")
-    if isinstance(last_draw, dict) and last_draw.get("geometry", {}).get("type") == "LineString":
-        drawn_coords = last_draw["geometry"].get("coordinates")
-    elif map_output.get("all_drawings"):
-        for item in reversed(map_output["all_drawings"]):
-            if isinstance(item, dict) and item.get("geometry", {}).get("type") == "LineString":
-                drawn_coords = item["geometry"].get("coordinates")
-                break
-
-if drawn_coords and len(drawn_coords) >= 2 and drawn_coords != st.session_state["custom_river_coords"]:
-    st.session_state["custom_river_coords"] = drawn_coords
-    st.session_state["draw_version"] += 1
-    st.rerun()
-
-with st.sidebar:
-    with st.expander("📋 Koordinat Sungai Aktif (Simpan Permanen)"):
-        st.code(json.dumps(st.session_state["custom_river_coords"]), language="json")
-
-# ==============================================================================
-# 7. PANEL ANALISIS HIDROLOGI MANNING & SIMULASI DEBIT
-# ==============================================================================
-if gee_aktif and tampilkan_hidrologi:
-    st.divider()
-    st.subheader("📊 Analisis Kapasitas Palung Sungai & Simulasi Luapan")
-
-    @st.cache_data(ttl=3600)
-    def hitung_hidrologi(b_w, h_b, n_man, coords_tuple):
-        coords = list(coords_tuple)
-        r_line = ee.Geometry.LineString(coords)
-        catchment = r_line.buffer(500)
-        dem_c = ee.ImageCollection("COPERNICUS/DEM/GLO30").select("DEM").mosaic().resample("bicubic").clip(catchment)
-        lulc = ee.ImageCollection("ESA/WorldCover/v200").first().clip(catchment)
-
-        area_img = ee.Image.pixelArea()
-        total_m2 = area_img.reduceRegion(ee.Reducer.sum(), catchment, 10).get("area").getInfo() or 1.0
-        area_ha = total_m2 / 10000.0
-
-        forest_m2 = area_img.updateMask(lulc.eq(10)).reduceRegion(ee.Reducer.sum(), catchment, 10).get("area").getInfo() or 0.0
-        open_m2 = area_img.updateMask(lulc.eq(30).Or(lulc.eq(40))).reduceRegion(ee.Reducer.sum(), catchment, 10).get("area").getInfo() or 0.0
-        built_m2 = area_img.updateMask(lulc.eq(50)).reduceRegion(ee.Reducer.sum(), catchment, 10).get("area").getInfo() or 0.0
-
-        pct_forest = (forest_m2 / total_m2) * 100
-        pct_open = (open_m2 / total_m2) * 100
-        pct_built = (built_m2 / total_m2) * 100
-        c_runoff = ((pct_forest * 0.25) + (pct_open * 0.55) + (pct_built * 0.85) + ((100 - pct_forest - pct_open - pct_built) * 0.45)) / 100
-
-        L_m = r_line.length(maxError=1).getInfo()
-        elev_start = dem_c.reduceRegion(ee.Reducer.first(), ee.Geometry.Point(coords[0]), 10).get("DEM").getInfo() or 100
-        elev_end = dem_c.reduceRegion(ee.Reducer.first(), ee.Geometry.Point(coords[-1]), 10).get("DEM").getInfo() or 90
-        H_m = max(abs(elev_start - elev_end), 1.0)
-        S_slope = H_m / L_m
-        tc_min = 0.0195 * (L_m ** 0.77) * (S_slope ** -0.385)
-
-        A_ch = b_w * h_b
-        P_wet = b_w + (2 * h_b)
-        R_hyd = A_ch / P_wet
-        Q_kap = (1.0 / n_man) * A_ch * (R_hyd ** (2 / 3)) * (S_slope ** 0.5)
-        I_meluap = Q_kap / (0.00278 * c_runoff * area_ha)
-
-        skenario = [
-            ("Hujan Sedang (15 mm/jam)", 15.0),
-            ("Hujan Lebat (30 mm/jam)", 30.0),
-            ("Hujan Sangat Lebat (50 mm/jam)", 50.0),
-            ("Hujan Badai Ekstrem (80 mm/jam)", 80.0)
-        ]
-        rows = []
-        for nama, intensitas in skenario:
-            Q_limp = 0.00278 * c_runoff * intensitas * area_ha
-            Q_luap = max(0.0, Q_limp - Q_kap)
-            tinggi_gen = 0.0 if Q_luap == 0 else (Q_luap / (40.0 * 1.2)) ** 0.6
-            ket = "AMAN (Tertampung di palung)" if Q_luap == 0 else ("BANJIR MERENDAM RUMAH" if tinggi_gen >= 0.8 else "WASPADA (Meluap ke bantaran)")
-            rows.append({
-                "Skenario Hujan": nama,
-                "Debit Limpasan (m³/dtk)": round(Q_limp, 2),
-                "Debit Meluap (m³/dtk)": round(Q_luap, 2),
-                "Tinggi Luapan (m)": round(tinggi_gen, 2),
-                "Status Dampak": ket
-            })
-
-        return {
-            "c_runoff": c_runoff,
-            "tc_min": tc_min,
-            "Q_kap": Q_kap,
-            "I_meluap": I_meluap,
-            "df_sim": pd.DataFrame(rows)
-        }
-
-    with st.spinner("Menghitung parameter hidrologi DAS & kapasitas palung..."):
-        hidro = hitung_hidrologi(b_width, h_bank, n_manning, tuple(tuple(c) for c in active_coords))
-
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Kapasitas Palung (Q_max)", f"{hidro['Q_kap']:.2f} m³/dtk")
-    col2.metric("Ambang Hujan Meluap", f"{hidro['I_meluap']:.1f} mm/jam")
-    col3.metric("Waktu Konsentrasi (Tc)", f"{hidro['tc_min']:.1f} menit")
-    col4.metric("Koefisien Limpasan (C)", f"{hidro['c_runoff']:.2f}")
-
-    st.dataframe(hidro["df_sim"], width="stretch", hide_index=True)
