@@ -397,7 +397,6 @@ if map_output:
 if drawn_coords and len(drawn_coords) >= 2 and drawn_coords != st.session_state["custom_river_coords"]:
     st.session_state["custom_river_coords"] = drawn_coords
     st.session_state["draw_version"] += 1
-    st.session_state["sumber_alur_radio"] = "Gambar Manual di Peta / Default"
     st.rerun()
 
 with st.sidebar:
