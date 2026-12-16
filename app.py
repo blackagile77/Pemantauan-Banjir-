@@ -65,11 +65,12 @@ def add_ee_layer(folium_map, ee_object, vis_params, name, show=True, opacity=1.0
         st.caption(f"Info layer '{name}': {err}")
 
 # ==============================================================================
-# 3. KONFIGURASI LOKUS & PARAMETER HIDROLOGI SUNGAI (DESA DUMATI - TELAGA BIRU)
+# 3. KONFIGURASI LOKUS & PARAMETER HIDROLOGI SUNGAI (DUMATI - TALUMELITO)
 # ==============================================================================
 LAT_LOKUS = 0.658942
 LON_LOKUS = 123.017057
-KODE_DESA_BMKG = "75.01.02.2007"
+KODE_DESA_BMKG = "75.01.10.2010"  # Kode resmi BMKG Desa Dumati, Kec. Telaga Biru
+LABEL_WILAYAH_TAMPILAN = "Koridor Sungai Desa Dumati – Talumelito, Kec. Telaga Biru"
 KECAMATAN_PANTAU = ["Telaga Biru", "Limboto", "Tilango"]
 
 DEFAULT_RIVER_COORDS = [
@@ -153,7 +154,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
         "waktu_cek": now_wita.strftime("%Y-%m-%d %H:%M:%S WITA"),
         "now_dt": now_wita.replace(tzinfo=None),
         "sumber_data": "BMKG Publik API (Prakiraan 3-Jaman)",
-        "wilayah_terbaca": "Desa Dumati, Kec. Telaga Biru",
+        "wilayah_terbaca": LABEL_WILAYAH_TAMPILAN,
         "curah_hujan_mm": None,
         "kondisi_cuaca": "-",
         "suhu_c": "-",
@@ -168,8 +169,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
         res = requests.get(url_cuaca, headers=headers, timeout=10)
         if res.status_code == 200:
             data = res.json()
-            lokasi = data.get("lokasi", {})
-            hasil["wilayah_terbaca"] = f"{lokasi.get('desa', 'Dumati')}, Kec. {lokasi.get('kecamatan', 'Telaga Biru')}"
+            hasil["wilayah_terbaca"] = LABEL_WILAYAH_TAMPILAN
             hari_list = data.get("data", [{}])[0].get("cuaca", [])
             slots = []
             for hari in hari_list:
@@ -719,7 +719,7 @@ folium.CircleMarker(
     fill=True,
     fill_color=border_color,
     fill_opacity=0.9,
-    popup=f"<b>Lokus Pantau</b><br>Status: {level}<br>Hujan: {hujan} mm"
+    popup=f"<b>Lokus Pantau ({LABEL_WILAYAH_TAMPILAN})</b><br>Status: {level}<br>Hujan: {hujan} mm"
 ).add_to(m)
 
 if sel_bldg:
@@ -813,7 +813,7 @@ if gee_aktif and tampilkan_hidrologi and bws is not None:
     ])
 
     with tab_pred:
-        st.caption("Sinkronisasi otomatis data prakiraan cuaca 3-jaman BMKG Desa Dumati dengan kapasitas palung sungai ($Q_{max}$) dan waktu konsentrasi ($T_c$).")
+        st.caption(f"Sinkronisasi otomatis data prakiraan cuaca 3-jaman BMKG {LABEL_WILAYAH_TAMPILAN} dengan kapasitas palung sungai ($Q_{{max}}$) dan waktu konsentrasi ($T_c$).")
         df_pred = pd.DataFrame(prediksi_slot_rows)
         st.dataframe(df_pred, width="stretch", hide_index=True)
 
@@ -865,13 +865,13 @@ if gee_aktif and tampilkan_hidrologi and bws is not None:
             col_dl1.download_button(
                 label="📥 Unduh Tabel Bangunan & Prediksi Waktu Genangan (CSV)",
                 data=csv_data,
-                file_name="prediksi_waktu_genangan_bangunan_dumati.csv",
+                file_name="prediksi_waktu_genangan_dumati_talumelito.csv",
                 mime="text/csv"
             )
             col_dl2.download_button(
                 label="🗺️ Unduh Peta Titik Bangunan (GeoJSON untuk ArcGIS/QGIS)",
                 data=bws["geojson_bldg"],
-                file_name="bangunan_rawan_banjir_dumati.geojson",
+                file_name="bangunan_rawan_banjir_dumati_talumelito.geojson",
                 mime="application/geo+json"
             )
 
