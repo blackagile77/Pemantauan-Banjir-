@@ -97,6 +97,9 @@ if "draw_version" not in st.session_state:
 if "sumber_alur_radio" not in st.session_state:
     st.session_state["sumber_alur_radio"] = "Gambar Manual di Peta / Default"
 
+if "selected_bldg" not in st.session_state:
+    st.session_state["selected_bldg"] = None
+
 with st.sidebar:
     st.header("⚙️ Parameter Sungai & Kajian")
     sumber_alur = st.radio(
@@ -106,6 +109,7 @@ with st.sidebar:
     )
     if st.button("Reset ke Garis Default"):
         st.session_state["custom_river_coords"] = DEFAULT_RIVER_COORDS
+        st.session_state["selected_bldg"] = None
         st.session_state["draw_version"] += 1
         st.rerun()
 
@@ -207,6 +211,164 @@ def cek_hujan_roi_gee():
         pass
     return 0.0
 
+@st.cache_data(ttl=3600)
+def analisis_lengkap_bws(b_w, h_b, n_man, b_des, h_tanggul_add, n_des, coords_tuple):
+    coords = list(coords_tuple)
+    r_line = ee.Geometry.LineString(coords)
+    catchment = r_line.buffer(500)
+    dem_c = ee.ImageCollection("COPERNICUS/DEM/GLO30").select("DEM").mosaic().resample("bicubic").clip(catchment)
+    lulc = ee.ImageCollection("ESA/WorldCover/v200").first().clip(catchment)
+
+    area_img = ee.Image.pixelArea()
+    total_m2 = area_img.reduceRegion(ee.Reducer.sum(), catchment, 10).get("area").getInfo() or 1.0
+    area_ha = total_m2 / 10000.0
+
+    forest_m2 = area_img.updateMask(lulc.eq(10)).reduceRegion(ee.Reducer.sum(), catchment, 10).get("area").getInfo() or 0.0
+    open_m2 = area_img.updateMask(lulc.eq(30).Or(lulc.eq(40))).reduceRegion(ee.Reducer.sum(), catchment, 10).get("area").getInfo() or 0.0
+    built_m2 = area_img.updateMask(lulc.eq(50)).reduceRegion(ee.Reducer.sum(), catchment, 10).get("area").getInfo() or 0.0
+
+    pct_forest = (forest_m2 / total_m2) * 100
+    pct_open = (open_m2 / total_m2) * 100
+    pct_built = (built_m2 / total_m2) * 100
+    c_runoff = ((pct_forest * 0.25) + (pct_open * 0.55) + (pct_built * 0.85) + ((100 - pct_forest - pct_open - pct_built) * 0.45)) / 100
+
+    L_m = r_line.length(maxError=1).getInfo()
+    n_samples = 25
+    distances = np.linspace(0, L_m, n_samples)
+    pts_list = []
+    for d in distances:
+        pt = r_line.cutLines([float(d)]).geometries().get(0)
+        end_pt = ee.Geometry(pt).coordinates().get(-1)
+        pts_list.append(ee.Feature(ee.Geometry.Point(end_pt), {"dist_m": float(d)}))
+
+    pts_fc = ee.FeatureCollection(pts_list)
+    sampled_elevs = dem_c.reduceRegions(collection=pts_fc, reducer=ee.Reducer.first(), scale=10).getInfo()
+
+    prof_dist, prof_elev = [], []
+    for f in sampled_elevs.get("features", []):
+        props = f.get("properties", {})
+        if props.get("first") is not None:
+            prof_dist.append(round(props["dist_m"], 1))
+            prof_elev.append(round(props["first"], 2))
+
+    if len(prof_elev) >= 2:
+        elev_start, elev_end = prof_elev[0], prof_elev[-1]
+    else:
+        elev_start = dem_c.reduceRegion(ee.Reducer.first(), ee.Geometry.Point(coords[0]), 10).get("DEM").getInfo() or 100
+        elev_end = dem_c.reduceRegion(ee.Reducer.first(), ee.Geometry.Point(coords[-1]), 10).get("DEM").getInfo() or 90
+        prof_dist, prof_elev = [0.0, round(L_m, 1)], [round(elev_start, 2), round(elev_end, 2)]
+
+    H_m = max(abs(elev_start - elev_end), 1.0)
+    S_slope = H_m / L_m
+    tc_min = 0.0195 * (L_m ** 0.77) * (S_slope ** -0.385)
+
+    A_ch = b_w * h_b
+    P_wet = b_w + (2 * h_b)
+    R_hyd = A_ch / P_wet
+    Q_kap = (1.0 / n_man) * A_ch * (R_hyd ** (2 / 3)) * (S_slope ** 0.5)
+    I_meluap = Q_kap / (0.00278 * c_runoff * area_ha)
+
+    h_total_des = h_b + h_tanggul_add
+    A_des = b_des * h_total_des
+    P_des = b_des + (2 * h_total_des)
+    R_des = A_des / P_des
+    Q_desain = (1.0 / n_des) * A_des * (R_des ** (2 / 3)) * (S_slope ** 0.5)
+    I_meluap_des = Q_desain / (0.00278 * c_runoff * area_ha)
+
+    f_corr = r_line.buffer(300)
+    r_fc = ee.FeatureCollection([ee.Feature(r_line)])
+    r_rast = r_fc.reduceToImage(properties=[], reducer=ee.Reducer.countEvery()).unmask(0)
+    r_elev = dem_c.updateMask(r_rast.gt(0))
+    near_elev = r_elev.focalMean(radius=150, units="meters").unmask(dem_c)
+    l_hand = dem_c.subtract(near_elev).max(0).clip(f_corr)
+    sempadan_15m = r_line.buffer(15)
+
+    genangan_mask = l_hand.lte(2.5)
+    luas_gen_m2 = area_img.updateMask(genangan_mask).reduceRegion(ee.Reducer.sum(), f_corr, 10).get("area").getInfo() or 0.0
+    luas_sawah_m2 = area_img.updateMask(genangan_mask.And(lulc.eq(40))).reduceRegion(ee.Reducer.sum(), f_corr, 10).get("area").getInfo() or 0.0
+    luas_mukim_m2 = area_img.updateMask(genangan_mask.And(lulc.eq(50))).reduceRegion(ee.Reducer.sum(), f_corr, 10).get("area").getInfo() or 0.0
+
+    bldgs = ee.FeatureCollection("GOOGLE/Research/open-buildings/v3/polygons").filterBounds(f_corr)
+    def eval_bldg(feat):
+        cent = feat.geometry().centroid(1)
+        c_xy = cent.coordinates()
+        h_val = l_hand.reduceRegion(ee.Reducer.first(), cent, 10).get(l_hand.bandNames().get(0))
+        in_semp = sempadan_15m.contains(cent, 1)
+        return ee.Feature(cent).set({
+            "hand_m": h_val,
+            "lon": c_xy.get(0),
+            "lat": c_xy.get(1),
+            "luas_bangunan_m2": feat.get("area_in_meters"),
+            "sempadan_15m": in_semp
+        })
+
+    b_eval = bldgs.map(eval_bldg).filter(ee.Filter.notNull(["hand_m"]))
+    b_rawan = b_eval.filter(ee.Filter.lte("hand_m", 2.5))
+    b_sempadan = b_eval.filter(ee.Filter.eq("sempadan_15m", True))
+
+    jml_rawan = b_rawan.size().getInfo()
+    jml_sempadan = b_sempadan.size().getInfo()
+
+    rawan_list = b_rawan.sort("hand_m").limit(200).getInfo()
+    bldg_rows = []
+    for idx, feat in enumerate(rawan_list.get("features", []), start=1):
+        p = feat.get("properties", {})
+        h_elev = round(float(p.get("hand_m", 0)), 2)
+        zona_lbl = "Bahaya Tinggi (<1.5m)" if h_elev <= 1.5 else "Bahaya Sedang (1.5-2.5m)"
+        bldg_rows.append({
+            "No": idx,
+            "Latitude": round(float(p.get("lat", 0)), 6),
+            "Longitude": round(float(p.get("lon", 0)), 6),
+            "Tinggi dari Muka Air (m)": h_elev,
+            "Luas Atap (m²)": round(float(p.get("luas_bangunan_m2", 0)), 1),
+            "Di Dalam Sempadan 15m": "YA (Melanggar)" if p.get("sempadan_15m") else "Tidak",
+            "Klasifikasi Risiko": zona_lbl
+        })
+
+    skenario = [
+        ("Hujan Sedang (15 mm/jam)", 15.0),
+        ("Hujan Lebat (30 mm/jam)", 30.0),
+        ("Hujan Sangat Lebat (50 mm/jam)", 50.0),
+        ("Hujan Badai Ekstrem (80 mm/jam)", 80.0)
+    ]
+    rows = []
+    for nama, intensitas in skenario:
+        Q_limp = 0.00278 * c_runoff * intensitas * area_ha
+        Q_luap_eks = max(0.0, Q_limp - Q_kap)
+        Q_luap_des = max(0.0, Q_limp - Q_desain)
+        tinggi_gen = 0.0 if Q_luap_eks == 0 else (Q_luap_eks / (40.0 * 1.2)) ** 0.6
+        ket_eks = "AMAN" if Q_luap_eks == 0 else ("BANJIR MERENDAM RUMAH" if tinggi_gen >= 0.8 else "WASPADA (Meluap ke bantaran)")
+        ket_des = "AMAN (Tertampung Desain)" if Q_luap_des == 0 else f"Masih Luap {Q_luap_des:.2f} m³/dtk"
+        rows.append({
+            "Skenario Hujan": nama,
+            "Debit Banjir (m³/dtk)": round(Q_limp, 2),
+            "Luapan Eksisting (m³/dtk)": round(Q_luap_eks, 2),
+            "Tinggi Luapan (m)": round(tinggi_gen, 2),
+            "Status Eksisting": ket_eks,
+            "Status Pasca Tanggul/Normalisasi": ket_des
+        })
+
+    return {
+        "L_m": L_m,
+        "S_slope": S_slope,
+        "c_runoff": c_runoff,
+        "tc_min": tc_min,
+        "Q_kap": Q_kap,
+        "I_meluap": I_meluap,
+        "Q_desain": Q_desain,
+        "I_meluap_des": I_meluap_des,
+        "jml_rawan": jml_rawan,
+        "jml_sempadan": jml_sempadan,
+        "luas_gen_ha": round(luas_gen_m2 / 10000.0, 2),
+        "luas_sawah_ha": round(luas_sawah_m2 / 10000.0, 2),
+        "luas_mukim_ha": round(luas_mukim_m2 / 10000.0, 2),
+        "prof_dist": prof_dist,
+        "prof_elev": prof_elev,
+        "df_sim": pd.DataFrame(rows),
+        "df_bldg": pd.DataFrame(bldg_rows),
+        "geojson_bldg": json.dumps(rawan_list)
+    }
+
 # ==============================================================================
 # 5. EKSEKUSI PEMANTAUAN REAL-TIME & RENDER PANEL STATUS
 # ==============================================================================
@@ -255,10 +417,37 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
+active_coords = st.session_state["custom_river_coords"]
+bws = None
+if gee_aktif:
+    with st.spinner("Memproses data spasial & hidrologi BWS..."):
+        bws = analisis_lengkap_bws(
+            b_width, h_bank, n_manning,
+            b_desain, h_tanggul, n_desain,
+            tuple(tuple(c) for c in active_coords)
+        )
+
 # ==============================================================================
 # 6. PEMODELAN SPASIAL MORFOLOGI LEMBAH, ZONA BANJIR & BANGUNAN (FOLIUM + GEE)
 # ==============================================================================
-m = folium.Map(location=[LAT_LOKUS, LON_LOKUS], zoom_start=15, tiles=None)
+sel_bldg = st.session_state.get("selected_bldg")
+if sel_bldg:
+    map_center = [sel_bldg["Latitude"], sel_bldg["Longitude"]]
+    map_zoom = 19
+    st.info(
+        f"🎯 **Fokus Peta ke Bangunan #{sel_bldg['No']}** | "
+        f"Koordinat: `{sel_bldg['Latitude']}, {sel_bldg['Longitude']}` | "
+        f"Tinggi dari Muka Air: **{sel_bldg['Tinggi dari Muka Air (m)']} m** | "
+        f"Sempadan 15m: **{sel_bldg['Di Dalam Sempadan 15m']}**"
+    )
+    if st.button("🔄 Kembalikan Tampilan Peta ke Seluruh Alur Sungai"):
+        st.session_state["selected_bldg"] = None
+        st.rerun()
+else:
+    map_center = [LAT_LOKUS, LON_LOKUS]
+    map_zoom = 15
+
+m = folium.Map(location=map_center, zoom_start=map_zoom, tiles=None)
 
 folium.TileLayer(
     tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
@@ -280,8 +469,6 @@ Draw(
         "circlemarker": False
     }
 ).add_to(m)
-
-active_coords = st.session_state["custom_river_coords"]
 
 if gee_aktif:
     titik_lokus = ee.Geometry.Point([LON_LOKUS, LAT_LOKUS])
@@ -338,16 +525,8 @@ if gee_aktif:
     buildings = ee.FeatureCollection("GOOGLE/Research/open-buildings/v3/polygons").filterBounds(flood_corridor)
     def check_flooded_building(feat):
         centroid = feat.geometry().centroid(1)
-        coords_pt = centroid.coordinates()
         hand_at_bldg = local_hand.reduceRegion(ee.Reducer.first(), centroid, 10).get(local_hand.bandNames().get(0))
-        in_sempadan = riparian_geom.contains(centroid, 1)
-        return ee.Feature(centroid).set({
-            "hand_m": hand_at_bldg,
-            "lon": coords_pt.get(0),
-            "lat": coords_pt.get(1),
-            "area_m2": feat.get("area_in_meters"),
-            "langgar_sempadan": in_sempadan
-        })
+        return ee.Feature(centroid).set({"hand_m": hand_at_bldg})
 
     bldg_centroids = buildings.map(check_flooded_building).filter(ee.Filter.notNull(["hand_m"]))
     impacted_buildings = bldg_centroids.filter(ee.Filter.lte("hand_m", 2.5))
@@ -387,13 +566,41 @@ folium.CircleMarker(
     popup=f"<b>Lokus Pantau</b><br>Status: {level}<br>Hujan: {hujan} mm"
 ).add_to(m)
 
+# Tampilkan Pin Penanda Khusus jika pengguna mengklik salah satu bangunan di tabel
+if sel_bldg:
+    popup_html = (
+        f"<div style='font-family:sans-serif; min-width:190px;'>"
+        f"<b>🏠 Bangunan Rawan #{sel_bldg['No']}</b><br>"
+        f"Elevasi dari Air: <b>{sel_bldg['Tinggi dari Muka Air (m)']} m</b><br>"
+        f"Luas Atap: {sel_bldg['Luas Atap (m²)']} m²<br>"
+        f"Sempadan 15m: <b>{sel_bldg['Di Dalam Sempadan 15m']}</b><br>"
+        f"Risiko: {sel_bldg['Klasifikasi Risiko']}"
+        f"</div>"
+    )
+    folium.Marker(
+        location=[sel_bldg["Latitude"], sel_bldg["Longitude"]],
+        popup=folium.Popup(popup_html, max_width=250),
+        tooltip=f"Bangunan #{sel_bldg['No']} ({sel_bldg['Tinggi dari Muka Air (m)']} m)",
+        icon=folium.Icon(color="purple", icon="home", prefix="fa")
+    ).add_to(m)
+    folium.Circle(
+        location=[sel_bldg["Latitude"], sel_bldg["Longitude"]],
+        radius=15,
+        color="#00ffff",
+        weight=3,
+        fill=True,
+        fill_color="#00ffff",
+        fill_opacity=0.25
+    ).add_to(m)
+
 folium.LayerControl(collapsed=False).add_to(m)
 
+bldg_key_suffix = f"_b{sel_bldg['No']}" if sel_bldg else ""
 map_output = st_folium(
     m,
     width=None,
     height=600,
-    key=f"peta_banjir_v{st.session_state['draw_version']}",
+    key=f"peta_banjir_v{st.session_state['draw_version']}{bldg_key_suffix}",
     returned_objects=["all_drawings", "last_active_drawing"]
 )
 
@@ -410,6 +617,7 @@ if map_output:
 
 if drawn_coords and len(drawn_coords) >= 2 and drawn_coords != st.session_state["custom_river_coords"]:
     st.session_state["custom_river_coords"] = drawn_coords
+    st.session_state["selected_bldg"] = None
     st.session_state["draw_version"] += 1
     st.rerun()
 
@@ -420,182 +628,10 @@ with st.sidebar:
 # ==============================================================================
 # 7. PANEL ANALISIS TEKNIS BWS: DAMPAK ASET, PROFIL SUNGAI & DESAIN KONSTRUKSI
 # ==============================================================================
-if gee_aktif and tampilkan_hidrologi:
+if gee_aktif and tampilkan_hidrologi and bws is not None:
     st.divider()
     st.subheader("📊 Evaluasi Kapasitas Palung, Desain Tanggul & Dampak Aset (Standar BWS)")
 
-    @st.cache_data(ttl=3600)
-    def analisis_lengkap_bws(b_w, h_b, n_man, b_des, h_tanggul_add, n_des, coords_tuple):
-        coords = list(coords_tuple)
-        r_line = ee.Geometry.LineString(coords)
-        catchment = r_line.buffer(500)
-        dem_c = ee.ImageCollection("COPERNICUS/DEM/GLO30").select("DEM").mosaic().resample("bicubic").clip(catchment)
-        lulc = ee.ImageCollection("ESA/WorldCover/v200").first().clip(catchment)
-
-        area_img = ee.Image.pixelArea()
-        total_m2 = area_img.reduceRegion(ee.Reducer.sum(), catchment, 10).get("area").getInfo() or 1.0
-        area_ha = total_m2 / 10000.0
-
-        forest_m2 = area_img.updateMask(lulc.eq(10)).reduceRegion(ee.Reducer.sum(), catchment, 10).get("area").getInfo() or 0.0
-        open_m2 = area_img.updateMask(lulc.eq(30).Or(lulc.eq(40))).reduceRegion(ee.Reducer.sum(), catchment, 10).get("area").getInfo() or 0.0
-        built_m2 = area_img.updateMask(lulc.eq(50)).reduceRegion(ee.Reducer.sum(), catchment, 10).get("area").getInfo() or 0.0
-
-        pct_forest = (forest_m2 / total_m2) * 100
-        pct_open = (open_m2 / total_m2) * 100
-        pct_built = (built_m2 / total_m2) * 100
-        c_runoff = ((pct_forest * 0.25) + (pct_open * 0.55) + (pct_built * 0.85) + ((100 - pct_forest - pct_open - pct_built) * 0.45)) / 100
-
-        # Profil Memanjang Sungai (Long Section) dari Hulu ke Hilir
-        L_m = r_line.length(maxError=1).getInfo()
-        n_samples = 25
-        distances = np.linspace(0, L_m, n_samples)
-        pts_list = []
-        for d in distances:
-            pt = r_line.cutLines([float(d)]).geometries().get(0)
-            end_pt = ee.Geometry(pt).coordinates().get(-1)
-            pts_list.append(ee.Feature(ee.Geometry.Point(end_pt), {"dist_m": float(d)}))
-        
-        pts_fc = ee.FeatureCollection(pts_list)
-        sampled_elevs = dem_c.reduceRegions(collection=pts_fc, reducer=ee.Reducer.first(), scale=10).getInfo()
-        
-        prof_dist, prof_elev = [], []
-        for f in sampled_elevs.get("features", []):
-            props = f.get("properties", {})
-            if props.get("first") is not None:
-                prof_dist.append(round(props["dist_m"], 1))
-                prof_elev.append(round(props["first"], 2))
-        
-        if len(prof_elev) >= 2:
-            elev_start, elev_end = prof_elev[0], prof_elev[-1]
-        else:
-            elev_start = dem_c.reduceRegion(ee.Reducer.first(), ee.Geometry.Point(coords[0]), 10).get("DEM").getInfo() or 100
-            elev_end = dem_c.reduceRegion(ee.Reducer.first(), ee.Geometry.Point(coords[-1]), 10).get("DEM").getInfo() or 90
-            prof_dist, prof_elev = [0.0, round(L_m, 1)], [round(elev_start, 2), round(elev_end, 2)]
-
-        H_m = max(abs(elev_start - elev_end), 1.0)
-        S_slope = H_m / L_m
-        tc_min = 0.0195 * (L_m ** 0.77) * (S_slope ** -0.385)
-
-        # Hidrolika Palung Eksisting
-        A_ch = b_w * h_b
-        P_wet = b_w + (2 * h_b)
-        R_hyd = A_ch / P_wet
-        Q_kap = (1.0 / n_man) * A_ch * (R_hyd ** (2 / 3)) * (S_slope ** 0.5)
-        I_meluap = Q_kap / (0.00278 * c_runoff * area_ha)
-
-        # Hidrolika Desain Normalisasi & Tanggul BWS
-        h_total_des = h_b + h_tanggul_add
-        A_des = b_des * h_total_des
-        P_des = b_des + (2 * h_total_des)
-        R_des = A_des / P_des
-        Q_desain = (1.0 / n_des) * A_des * (R_des ** (2 / 3)) * (S_slope ** 0.5)
-        I_meluap_des = Q_desain / (0.00278 * c_runoff * area_ha)
-
-        # Inventarisasi Bangunan Terdampak & Pelanggaran Sempadan 15m
-        f_corr = r_line.buffer(300)
-        r_fc = ee.FeatureCollection([ee.Feature(r_line)])
-        r_rast = r_fc.reduceToImage(properties=[], reducer=ee.Reducer.countEvery()).unmask(0)
-        r_elev = dem_c.updateMask(r_rast.gt(0))
-        near_elev = r_elev.focalMean(radius=150, units="meters").unmask(dem_c)
-        l_hand = dem_c.subtract(near_elev).max(0).clip(f_corr)
-        sempadan_15m = r_line.buffer(15)
-
-        # Luas Lahan Terdampak Genangan (< 2.5m) dalam Hektar
-        genangan_mask = l_hand.lte(2.5)
-        luas_gen_m2 = area_img.updateMask(genangan_mask).reduceRegion(ee.Reducer.sum(), f_corr, 10).get("area").getInfo() or 0.0
-        luas_sawah_m2 = area_img.updateMask(genangan_mask.And(lulc.eq(40))).reduceRegion(ee.Reducer.sum(), f_corr, 10).get("area").getInfo() or 0.0
-        luas_mukim_m2 = area_img.updateMask(genangan_mask.And(lulc.eq(50))).reduceRegion(ee.Reducer.sum(), f_corr, 10).get("area").getInfo() or 0.0
-
-        bldgs = ee.FeatureCollection("GOOGLE/Research/open-buildings/v3/polygons").filterBounds(f_corr)
-        def eval_bldg(feat):
-            cent = feat.geometry().centroid(1)
-            c_xy = cent.coordinates()
-            h_val = l_hand.reduceRegion(ee.Reducer.first(), cent, 10).get(l_hand.bandNames().get(0))
-            in_semp = sempadan_15m.contains(cent, 1)
-            return ee.Feature(cent).set({
-                "hand_m": h_val,
-                "lon": c_xy.get(0),
-                "lat": c_xy.get(1),
-                "luas_bangunan_m2": feat.get("area_in_meters"),
-                "sempadan_15m": in_semp
-            })
-
-        b_eval = bldgs.map(eval_bldg).filter(ee.Filter.notNull(["hand_m"]))
-        b_rawan = b_eval.filter(ee.Filter.lte("hand_m", 2.5))
-        b_sempadan = b_eval.filter(ee.Filter.eq("sempadan_15m", True))
-
-        jml_rawan = b_rawan.size().getInfo()
-        jml_sempadan = b_sempadan.size().getInfo()
-
-        # Ekstrak daftar koordinat bangunan rawan untuk CSV & GeoJSON (maks 200 titik terparah)
-        rawan_list = b_rawan.sort("hand_m").limit(200).getInfo()
-        bldg_rows = []
-        for idx, feat in enumerate(rawan_list.get("features", []), start=1):
-            p = feat.get("properties", {})
-            h_elev = round(float(p.get("hand_m", 0)), 2)
-            zona_lbl = "Bahaya Tinggi (<1.5m)" if h_elev <= 1.5 else "Bahaya Sedang (1.5-2.5m)"
-            bldg_rows.append({
-                "No": idx,
-                "Latitude": round(float(p.get("lat", 0)), 6),
-                "Longitude": round(float(p.get("lon", 0)), 6),
-                "Tinggi dari Muka Air (m)": h_elev,
-                "Luas Atap (m²)": round(float(p.get("luas_bangunan_m2", 0)), 1),
-                "Di Dalam Sempadan 15m": "YA (Melanggar)" if p.get("sempadan_15m") else "Tidak",
-                "Klasifikasi Risiko": zona_lbl
-            })
-
-        skenario = [
-            ("Hujan Sedang (15 mm/jam)", 15.0),
-            ("Hujan Lebat (30 mm/jam)", 30.0),
-            ("Hujan Sangat Lebat (50 mm/jam)", 50.0),
-            ("Hujan Badai Ekstrem (80 mm/jam)", 80.0)
-        ]
-        rows = []
-        for nama, intensitas in skenario:
-            Q_limp = 0.00278 * c_runoff * intensitas * area_ha
-            Q_luap_eks = max(0.0, Q_limp - Q_kap)
-            Q_luap_des = max(0.0, Q_limp - Q_desain)
-            tinggi_gen = 0.0 if Q_luap_eks == 0 else (Q_luap_eks / (40.0 * 1.2)) ** 0.6
-            ket_eks = "AMAN" if Q_luap_eks == 0 else ("BANJIR MERENDAM RUMAH" if tinggi_gen >= 0.8 else "WASPADA (Meluap ke bantaran)")
-            ket_des = "AMAN (Tertampung Desain)" if Q_luap_des == 0 else f"Masih Luap {Q_luap_des:.2f} m³/dtk"
-            rows.append({
-                "Skenario Hujan": nama,
-                "Debit Banjir (m³/dtk)": round(Q_limp, 2),
-                "Luapan Eksisting (m³/dtk)": round(Q_luap_eks, 2),
-                "Tinggi Luapan (m)": round(tinggi_gen, 2),
-                "Status Eksisting": ket_eks,
-                "Status Pasca Tanggul/Normalisasi": ket_des
-            })
-
-        return {
-            "L_m": L_m,
-            "S_slope": S_slope,
-            "c_runoff": c_runoff,
-            "tc_min": tc_min,
-            "Q_kap": Q_kap,
-            "I_meluap": I_meluap,
-            "Q_desain": Q_desain,
-            "I_meluap_des": I_meluap_des,
-            "jml_rawan": jml_rawan,
-            "jml_sempadan": jml_sempadan,
-            "luas_gen_ha": round(luas_gen_m2 / 10000.0, 2),
-            "luas_sawah_ha": round(luas_sawah_m2 / 10000.0, 2),
-            "luas_mukim_ha": round(luas_mukim_m2 / 10000.0, 2),
-            "prof_dist": prof_dist,
-            "prof_elev": prof_elev,
-            "df_sim": pd.DataFrame(rows),
-            "df_bldg": pd.DataFrame(bldg_rows),
-            "geojson_bldg": json.dumps(rawan_list)
-        }
-
-    with st.spinner("Menjalankan pemodelan hidrolika, inventarisasi aset & profil memanjang sungai..."):
-        bws = analisis_lengkap_bws(
-            b_width, h_bank, n_manning,
-            b_desain, h_tanggul, n_desain,
-            tuple(tuple(c) for c in active_coords)
-        )
-
-    # Baris 1: Metrik Kapasitas Palung Eksisting vs Rencana Desain BWS
     st.markdown("##### 1. Perbandingan Kapasitas Palung Eksisting vs. Rencana Desain Konstruksi")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Kapasitas Eksisting (Q_eks)", f"{bws['Q_kap']:.2f} m³/dtk", f"Ambang: {bws['I_meluap']:.1f} mm/jam", delta_color="off")
@@ -607,7 +643,6 @@ if gee_aktif and tampilkan_hidrologi:
     c3.metric("Panjang & Kemiringan Sungai", f"{bws['L_m']:.0f} m", f"Slope: {bws['S_slope']:.4f} | Tc: {bws['tc_min']:.1f} mnt", delta_color="off")
     c4.metric("Koefisien Limpasan DAS (C)", f"{bws['c_runoff']:.2f}", "Berbasis Tutupan Lahan ESA 10m", delta_color="off")
 
-    # Baris 2: Metrik Inventarisasi Aset & Sempadan Sungai
     st.markdown("##### 2. Inventarisasi Bangunan Terdampak, Sempadan 15m & Lahan Pertanian")
     a1, a2, a3, a4 = st.columns(4)
     a1.metric("Bangunan Zona Rawan (<2.5m)", f"{bws['jml_rawan']} Unit", "Google Open Buildings v3", delta_color="off")
@@ -615,7 +650,6 @@ if gee_aktif and tampilkan_hidrologi:
     a3.metric("Total Zona Genangan (<2.5m)", f"{bws['luas_gen_ha']} Ha", f"Permukiman: {bws['luas_mukim_ha']} Ha", delta_color="off")
     a4.metric("Lahan Sawah / Pertanian Terancam", f"{bws['luas_sawah_ha']} Ha", "Sektor Irigasi & Pangan", delta_color="off")
 
-    # Baris 3: Tab Teknis (Simulasi Debit, Grafik Profil & Hidrograf, Database Survei)
     tab1, tab2, tab3 = st.tabs([
         "📋 Tabel Simulasi Debit & Efektivitas Tanggul",
         "📈 Profil Memanjang Sungai (Long Section) & Hidrograf Banjir",
@@ -664,6 +698,7 @@ if gee_aktif and tampilkan_hidrologi:
 
     with tab3:
         if not bws["df_bldg"].empty:
+            st.caption("💡 **Tip Interaktif:** Klik kotak centang di sebelah kiri salah satu baris bangunan di bawah untuk langsung menyorot & memperbesar (zoom) posisi bangunan tersebut di peta atas.")
             col_dl1, col_dl2 = st.columns(2)
             csv_data = bws["df_bldg"].to_csv(index=False).encode("utf-8")
             col_dl1.download_button(
@@ -678,6 +713,24 @@ if gee_aktif and tampilkan_hidrologi:
                 file_name="bangunan_rawan_banjir_dumati.geojson",
                 mime="application/geo+json"
             )
-            st.dataframe(bws["df_bldg"], width="stretch", hide_index=True)
+
+            event = st.dataframe(
+                bws["df_bldg"],
+                width="stretch",
+                hide_index=True,
+                on_select="rerun",
+                selection_mode="single-row",
+                key="tabel_bangunan_interaktif"
+            )
+
+            selected_rows = event.selection.rows if event and hasattr(event, "selection") else []
+            if selected_rows:
+                chosen = bws["df_bldg"].iloc[selected_rows[0]].to_dict()
+                if st.session_state.get("selected_bldg") != chosen:
+                    st.session_state["selected_bldg"] = chosen
+                    st.rerun()
+            elif st.session_state.get("selected_bldg") is not None:
+                st.session_state["selected_bldg"] = None
+                st.rerun()
         else:
             st.info("Tidak ditemukan bangunan di dalam koridor bahaya < 2.5m pada garis sungai yang dipilih.")
