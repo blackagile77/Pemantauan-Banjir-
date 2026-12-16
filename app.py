@@ -128,14 +128,18 @@ with st.sidebar:
 
     st.divider()
     mode_simulasi = st.selectbox(
-        "Mode Uji Peringatan Banjir:",
-        ["Real-Time Otomatis (BMKG / Satelit)", "Simulasi WASPADA (Hujan 15 mm)", "Simulasi AWAS (Hujan Ekstrem 45 mm)"]
+        "Mode Uji Peringatan & Prediksi Waktu:",
+        [
+            "Real-Time Otomatis (Prakiraan BMKG 72 Jam)",
+            "Simulasi WASPADA (Prediksi Hujan 25 mm/jam)",
+            "Simulasi AWAS (Prediksi Hujan Ekstrem 55 mm/jam)"
+        ]
     )
     tampilkan_kontur = st.checkbox("Tampilkan Kontur Lembah 2m", value=True)
-    tampilkan_hidrologi = st.checkbox("Tampilkan Analisis Teknis & Grafik BWS", value=True)
+    tampilkan_hidrologi = st.checkbox("Tampilkan Analisis Teknis & Prediksi Waktu", value=True)
 
 # ==============================================================================
-# 4. FUNGSI PENARIKAN DATA REAL-TIME BMKG & SATELIT GEE
+# 4. FUNGSI PENARIKAN DATA REAL-TIME & PRAKIRAAN 72 JAM BMKG
 # ==============================================================================
 def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     headers = {
@@ -144,16 +148,19 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
         "Referer": "https://www.bmkg.go.id/"
     }
     wita = timezone(timedelta(hours=8))
+    now_wita = datetime.now(wita)
     hasil = {
-        "waktu_cek": datetime.now(wita).strftime("%Y-%m-%d %H:%M:%S WITA"),
-        "sumber_data": "BMKG Publik API (Presisi Desa)",
+        "waktu_cek": now_wita.strftime("%Y-%m-%d %H:%M:%S WITA"),
+        "now_dt": now_wita.replace(tzinfo=None),
+        "sumber_data": "BMKG Publik API (Prakiraan 3-Jaman)",
         "wilayah_terbaca": "Desa Dumati, Kec. Telaga Biru",
         "curah_hujan_mm": None,
         "kondisi_cuaca": "-",
         "suhu_c": "-",
         "kelembapan": "-",
         "nowcast_aktif": False,
-        "pesan_nowcast": "Tidak ada peringatan dini ekstrem di DAS ini."
+        "pesan_nowcast": "Tidak ada peringatan dini ekstrem di DAS ini.",
+        "forecast_slots": []
     }
 
     url_cuaca = f"https://api.bmkg.go.id/publik/prakiraan-cuaca?adm4={kode_desa}"
@@ -163,11 +170,37 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
             data = res.json()
             lokasi = data.get("lokasi", {})
             hasil["wilayah_terbaca"] = f"{lokasi.get('desa', 'Dumati')}, Kec. {lokasi.get('kecamatan', 'Telaga Biru')}"
-            slot = data["data"][0]["cuaca"][0][0]
-            hasil["curah_hujan_mm"] = float(slot.get("tp", 0.0))
-            hasil["kondisi_cuaca"] = slot.get("weather_desc", "-")
-            hasil["suhu_c"] = f"{slot.get('t', '-')}°C"
-            hasil["kelembapan"] = f"{slot.get('hu', '-')}%"
+            hari_list = data.get("data", [{}])[0].get("cuaca", [])
+            slots = []
+            for hari in hari_list:
+                for s in hari:
+                    dt_str = s.get("local_datetime") or s.get("datetime")
+                    try:
+                        dt_obj = datetime.strptime(dt_str[:19], "%Y-%m-%d %H:%M:%S")
+                    except Exception:
+                        continue
+                    tp_3h = float(s.get("tp", 0.0))
+                    desc_cuaca = s.get("weather_desc", "-")
+                    # Konversi akumulasi 3 jam ke intensitas puncak efektif (mm/jam)
+                    # Faktor distribusi hujan konvektif tropis: puncak 1 jam ~ 65% dari total 3 jam
+                    intensitas_jam = round(tp_3h * 0.65, 2)
+                    if "lebat" in desc_cuaca.lower() or "petir" in desc_cuaca.lower():
+                        intensitas_jam = max(intensitas_jam, 22.0)
+                    slots.append({
+                        "waktu_dt": dt_obj,
+                        "waktu_label": dt_obj.strftime("%d %b %H:%M"),
+                        "tp_3jam_mm": tp_3h,
+                        "intensitas_mm_jam": intensitas_jam,
+                        "cuaca": desc_cuaca,
+                        "suhu": s.get("t", "-"),
+                        "rh": s.get("hu", "-")
+                    })
+            if slots:
+                hasil["forecast_slots"] = slots
+                hasil["curah_hujan_mm"] = slots[0]["tp_3jam_mm"]
+                hasil["kondisi_cuaca"] = slots[0]["cuaca"]
+                hasil["suhu_c"] = f"{slots[0]['suhu']}°C"
+                hasil["kelembapan"] = f"{slots[0]['rh']}%"
     except Exception:
         pass
 
@@ -319,9 +352,9 @@ def analisis_lengkap_bws(b_w, h_b, n_man, b_des, h_tanggul_add, n_des, coords_tu
             "No": idx,
             "Latitude": round(float(p.get("lat", 0)), 6),
             "Longitude": round(float(p.get("lon", 0)), 6),
-            "Tinggi dari Muka Air (m)": h_elev,
+            "Elevasi dari Air (m)": h_elev,
             "Luas Atap (m²)": round(float(p.get("luas_bangunan_m2", 0)), 1),
-            "Di Dalam Sempadan 15m": "YA (Melanggar)" if p.get("sempadan_15m") else "Tidak",
+            "Sempadan 15m": "YA (Melanggar)" if p.get("sempadan_15m") else "Tidak",
             "Klasifikasi Risiko": zona_lbl
         })
 
@@ -349,6 +382,7 @@ def analisis_lengkap_bws(b_w, h_b, n_man, b_des, h_tanggul_add, n_des, coords_tu
         })
 
     return {
+        "area_ha": area_ha,
         "L_m": L_m,
         "S_slope": S_slope,
         "c_runoff": c_runoff,
@@ -370,7 +404,7 @@ def analisis_lengkap_bws(b_w, h_b, n_man, b_des, h_tanggul_add, n_des, coords_tu
     }
 
 # ==============================================================================
-# 5. EKSEKUSI PEMANTAUAN REAL-TIME & RENDER PANEL STATUS
+# 5. EKSEKUSI PEMANTAUAN REAL-TIME & PREDIKSI JAM/MENIT GENANGAN
 # ==============================================================================
 status = pantau_bmkg_lokus(KODE_DESA_BMKG, KECAMATAN_PANTAU)
 
@@ -379,27 +413,158 @@ if status["curah_hujan_mm"] is None:
     status["sumber_data"] = "Satelit JAXA GSMaP (Akumulasi 24 Jam di ROI)"
     status["kondisi_cuaca"] = "Pemantauan Radar/Satelit"
 
-if mode_simulasi == "Simulasi WASPADA (Hujan 15 mm)":
-    status["curah_hujan_mm"] = 15.0
-    status["sumber_data"] = "SIMULASI UJI SISTEM"
-elif mode_simulasi == "Simulasi AWAS (Hujan Ekstrem 45 mm)":
-    status["curah_hujan_mm"] = 45.0
+# Bangun daftar slot waktu prakiraan (gabungkan BMKG + mode simulasi jika dipilih)
+forecast_list = list(status["forecast_slots"])
+if not forecast_list:
+    base_dt = status["now_dt"].replace(minute=0, second=0, microsecond=0)
+    forecast_list = [
+        {
+            "waktu_dt": base_dt + timedelta(hours=3 * i),
+            "waktu_label": (base_dt + timedelta(hours=3 * i)).strftime("%d %b %H:%M"),
+            "tp_3jam_mm": 0.0,
+            "intensitas_mm_jam": 0.0,
+            "cuaca": "Cerah Berawan",
+            "suhu": "-",
+            "rh": "-"
+        }
+        for i in range(8)
+    ]
+
+if mode_simulasi == "Simulasi WASPADA (Prediksi Hujan 25 mm/jam)":
+    status["curah_hujan_mm"] = 25.0
+    status["sumber_data"] = "SIMULASI PREDIKSI BMKG (WASPADA)"
+    forecast_list[0]["intensitas_mm_jam"] = 25.0
+    forecast_list[0]["tp_3jam_mm"] = 38.0
+    forecast_list[0]["cuaca"] = "Hujan Lebat (Simulasi)"
+elif mode_simulasi == "Simulasi AWAS (Prediksi Hujan Ekstrem 55 mm/jam)":
+    status["curah_hujan_mm"] = 55.0
     status["nowcast_aktif"] = True
-    status["pesan_nowcast"] = "Simulasi Peringatan Dini Hujan Lebat & Luapan Sungai"
-    status["sumber_data"] = "SIMULASI UJI SISTEM"
+    status["pesan_nowcast"] = "Peringatan Dini Hujan Sangat Lebat Disertai Petir"
+    status["sumber_data"] = "SIMULASI PREDIKSI BMKG (AWAS)"
+    forecast_list[0]["intensitas_mm_jam"] = 55.0
+    forecast_list[0]["tp_3jam_mm"] = 85.0
+    forecast_list[0]["cuaca"] = "Hujan Petir Ekstrem (Simulasi)"
+elif status["nowcast_aktif"]:
+    # Jika BMKG merilis Nowcast aktif saat ini, slot terdekat diproyeksikan minimal 35 mm/jam
+    forecast_list[0]["intensitas_mm_jam"] = max(forecast_list[0]["intensitas_mm_jam"], 35.0)
+    forecast_list[0]["cuaca"] = "Nowcast Hujan Lebat BMKG"
+
+active_coords = st.session_state["custom_river_coords"]
+bws = None
+if gee_aktif:
+    with st.spinner("Menghitung hidrologi DAS & menyinkronkan waktu genangan BMKG..."):
+        bws = analisis_lengkap_bws(
+            b_width, h_bank, n_manning,
+            b_desain, h_tanggul, n_desain,
+            tuple(tuple(c) for c in active_coords)
+        )
+
+# Kalkulasi Prediksi Jam & Menit Luapan per Slot BMKG
+prediksi_slot_rows = []
+slot_meluap_pertama = None
+puncak_muka_air_m = 0.0
+waktu_puncak_banjir = "-"
+
+if bws is not None:
+    tc_menit = max(bws["tc_min"], 10.0)
+    tp_menit = 0.6 * tc_menit  # Waktu naik menuju puncak debit (time to peak)
+
+    for sl in forecast_list:
+        i_jam = sl["intensitas_mm_jam"]
+        q_limp = 0.00278 * bws["c_runoff"] * i_jam * bws["area_ha"]
+        q_luap = max(0.0, q_limp - bws["Q_kap"])
+        h_luap_m = 0.0 if q_luap == 0 else round((q_luap / (40.0 * 1.2)) ** 0.6, 2)
+
+        # Hitung jam & menit mulai meluap jika debit melampaui kapasitas palung
+        if q_luap > 0:
+            rasio_ambang = min(0.95, bws["Q_kap"] / max(q_limp, 0.01))
+            menit_mulai_luap = int(round(tp_menit * rasio_ambang))
+            menit_puncak = int(round(tp_menit))
+            dt_mulai = sl["waktu_dt"] + timedelta(minutes=menit_mulai_luap)
+            dt_puncak = sl["waktu_dt"] + timedelta(minutes=menit_puncak)
+            info_waktu_luap = f"Meluap pukul {dt_mulai.strftime('%H:%M')} WITA (Puncak {dt_puncak.strftime('%H:%M')})"
+            status_slot = "AWAS MELUAP" if h_luap_m >= 0.5 else "WASPADA BANTARAN"
+
+            if slot_meluap_pertama is None:
+                slot_meluap_pertama = {
+                    "tanggal_jam_hujan": sl["waktu_dt"].strftime("%d %b %Y, %H:%M WITA"),
+                    "jam_mulai_luap": dt_mulai.strftime("%d %b %Y pukul %H:%M WITA"),
+                    "jam_puncak": dt_puncak.strftime("%H:%M WITA"),
+                    "intensitas": i_jam,
+                    "h_luap_m": h_luap_m,
+                    "dt_mulai": dt_mulai,
+                    "tp_menit": tp_menit
+                }
+            if h_luap_m > puncak_muka_air_m:
+                puncak_muka_air_m = h_luap_m
+                waktu_puncak_banjir = dt_puncak.strftime("%d %b %Y pukul %H:%M WITA")
+        else:
+            info_waktu_luap = "Tertampung di palung"
+            status_slot = "AMAN"
+
+        prediksi_slot_rows.append({
+            "Waktu Prakiraan (WITA)": sl["waktu_label"],
+            "Prakiraan Cuaca BMKG": sl["cuaca"],
+            "Hujan 3-Jam (mm)": sl["tp_3jam_mm"],
+            "Intensitas Efektif (mm/jam)": i_jam,
+            "Debit Sungai (m³/dtk)": round(q_limp, 2),
+            "Tinggi Luapan (m)": h_luap_m,
+            "Estimasi Jam/Menit Luapan": info_waktu_luap,
+            "Status": status_slot
+        })
+
+    # Tambahkan kolom prediksi waktu mulai tergenang untuk setiap bangunan di tabel
+    if not bws["df_bldg"].empty:
+        est_waktu_list = []
+        est_tinggi_cm_list = []
+        for _, row_b in bws["df_bldg"].iterrows():
+            elev_b = row_b["Elevasi dari Air (m)"]
+            if slot_meluap_pertama is not None and puncak_muka_air_m >= elev_b:
+                # Interpolasi menit dari saat mulai meluap hingga mencapai elevasi bangunan
+                proporsi_tinggi = min(1.0, elev_b / max(puncak_muka_air_m, 0.01))
+                tambahan_menit = int(round((slot_meluap_pertama["tp_menit"] * 0.5) * proporsi_tinggi))
+                waktu_kena = slot_meluap_pertama["dt_mulai"] + timedelta(minutes=tambahan_menit)
+                genangan_cm = int(round((puncak_muka_air_m - elev_b) * 100))
+                est_waktu_list.append(f"⚠️ {waktu_kena.strftime('%d %b, %H:%M WITA')}")
+                est_tinggi_cm_list.append(f"+{max(genangan_cm, 1)} cm")
+            elif slot_meluap_pertama is not None:
+                est_waktu_list.append("Aman (Di atas muka air banjir)")
+                est_tinggi_cm_list.append("0 cm")
+            else:
+                est_waktu_list.append("Aman (Tidak ada prediksi luapan)")
+                est_tinggi_cm_list.append("0 cm")
+
+        bws["df_bldg"]["Estimasi Mulai Tergenang"] = est_waktu_list
+        bws["df_bldg"]["Prediksi Tinggi Air"] = est_tinggi_cm_list
 
 hujan = status["curah_hujan_mm"]
 nowcast = status["nowcast_aktif"]
 
-if nowcast or hujan >= 20.0:
-    level = "AWAS - POTENSI BANJIR EKSTREM"
+if nowcast or slot_meluap_pertama is not None or hujan >= 20.0:
+    level = "AWAS / SIAGA - POTENSI LUAPAN TERDETEKSI" if slot_meluap_pertama else "WASPADA - HUJAN LEBAT BMKG"
     bg_color, border_color, warna_pin = "#4a0e0e", "#ff4d4d", "red"
 elif hujan >= 5.0:
-    level = "WASPADA - GENANGAN BANTARAN"
+    level = "WASPADA - HUJAN SEDANG"
     bg_color, border_color, warna_pin = "#4a2c0e", "#ffa64d", "orange"
 else:
     level = "AMAN - KONDISI NORMAL"
     bg_color, border_color, warna_pin = "#0e3b1e", "#2ecc71", "#00FF00"
+
+banner_prediksi_waktu = ""
+if slot_meluap_pertama is not None:
+    banner_prediksi_waktu = (
+        f"<div style='margin-top:8px; padding:8px 12px; background:rgba(0,0,0,0.35); border-radius:6px; border:1px solid #ff8888;'>"
+        f"⏱️ <b>PREDIKSI WAKTU GENANGAN (BMKG + HIDROLIKA):</b> Hujan lebat diprediksi mulai <b>{slot_meluap_pertama['tanggal_jam_hujan']}</b> "
+        f"({slot_meluap_pertama['intensitas']} mm/jam). Air diperkirakan mulai meluap ke bantaran pada <b>{slot_meluap_pertama['jam_mulai_luap']}</b> "
+        f"dan mencapai puncak genangan <b>+{puncak_muka_air_m:.2f} m</b> pada <b>{waktu_puncak_banjir}</b>."
+        f"</div>"
+    )
+else:
+    banner_prediksi_waktu = (
+        f"<div style='margin-top:8px; padding:6px 12px; background:rgba(0,0,0,0.25); border-radius:6px;'>"
+        f"⏱️ <b>PREDIKSI 72 JAM BMKG:</b> Seluruh prakiraan hujan 3 hari ke depan masih di bawah ambang luapan palung ({bws['I_meluap']:.1f} mm/jam)."
+        f"</div>"
+    ) if bws else ""
 
 st.markdown(f"""
 <div style="background-color:{bg_color}; border-left: 6px solid {border_color}; padding: 16px 20px; border-radius: 8px; color: #ffffff; margin-bottom: 14px;">
@@ -410,22 +575,13 @@ st.markdown(f"""
     <h2 style="margin: 8px 0 4px 0; color: {border_color};">{level}</h2>
     <div style="font-size: 14px; line-height: 1.6;">
         <b>Lokus:</b> {status['wilayah_terbaca']} (<code>{LAT_LOKUS:.6f}, {LON_LOKUS:.6f}</code>) &nbsp;|&nbsp;
-        <b>Curah Hujan:</b> {hujan} mm ({status['sumber_data']})<br>
+        <b>Curah Hujan Saat Ini:</b> {hujan} mm ({status['sumber_data']})<br>
         <b>Cuaca:</b> {status['kondisi_cuaca']} (Suhu: {status['suhu_c']} | RH: {status['kelembapan']}) &nbsp;|&nbsp;
         <b>Nowcast BMKG:</b> {'⚠️ AKTIF - ' + status['pesan_nowcast'] if nowcast else 'Tidak ada peringatan cuaca ekstrem'}
     </div>
+    {banner_prediksi_waktu}
 </div>
 """, unsafe_allow_html=True)
-
-active_coords = st.session_state["custom_river_coords"]
-bws = None
-if gee_aktif:
-    with st.spinner("Memproses data spasial & hidrologi BWS..."):
-        bws = analisis_lengkap_bws(
-            b_width, h_bank, n_manning,
-            b_desain, h_tanggul, n_desain,
-            tuple(tuple(c) for c in active_coords)
-        )
 
 # ==============================================================================
 # 6. PEMODELAN SPASIAL MORFOLOGI LEMBAH, ZONA BANJIR & BANGUNAN (FOLIUM + GEE)
@@ -437,8 +593,8 @@ if sel_bldg:
     st.info(
         f"🎯 **Fokus Peta ke Bangunan #{sel_bldg['No']}** | "
         f"Koordinat: `{sel_bldg['Latitude']}, {sel_bldg['Longitude']}` | "
-        f"Tinggi dari Muka Air: **{sel_bldg['Tinggi dari Muka Air (m)']} m** | "
-        f"Sempadan 15m: **{sel_bldg['Di Dalam Sempadan 15m']}**"
+        f"Elevasi dari Air: **{sel_bldg['Elevasi dari Air (m)']} m** | "
+        f"Estimasi Mulai Tergenang: **{sel_bldg.get('Estimasi Mulai Tergenang', '-')}**"
     )
     if st.button("🔄 Kembalikan Tampilan Peta ke Seluruh Alur Sungai"):
         st.session_state["selected_bldg"] = None
@@ -566,21 +722,20 @@ folium.CircleMarker(
     popup=f"<b>Lokus Pantau</b><br>Status: {level}<br>Hujan: {hujan} mm"
 ).add_to(m)
 
-# Tampilkan Pin Penanda Khusus jika pengguna mengklik salah satu bangunan di tabel
 if sel_bldg:
     popup_html = (
-        f"<div style='font-family:sans-serif; min-width:190px;'>"
+        f"<div style='font-family:sans-serif; min-width:210px;'>"
         f"<b>🏠 Bangunan Rawan #{sel_bldg['No']}</b><br>"
-        f"Elevasi dari Air: <b>{sel_bldg['Tinggi dari Muka Air (m)']} m</b><br>"
-        f"Luas Atap: {sel_bldg['Luas Atap (m²)']} m²<br>"
-        f"Sempadan 15m: <b>{sel_bldg['Di Dalam Sempadan 15m']}</b><br>"
-        f"Risiko: {sel_bldg['Klasifikasi Risiko']}"
+        f"Elevasi dari Air: <b>{sel_bldg['Elevasi dari Air (m)']} m</b><br>"
+        f"Estimasi Tergenang: <b>{sel_bldg.get('Estimasi Mulai Tergenang', '-')}</b><br>"
+        f"Prediksi Tinggi Air: <b>{sel_bldg.get('Prediksi Tinggi Air', '-')}</b><br>"
+        f"Sempadan 15m: <b>{sel_bldg['Sempadan 15m']}</b>"
         f"</div>"
     )
     folium.Marker(
         location=[sel_bldg["Latitude"], sel_bldg["Longitude"]],
-        popup=folium.Popup(popup_html, max_width=250),
-        tooltip=f"Bangunan #{sel_bldg['No']} ({sel_bldg['Tinggi dari Muka Air (m)']} m)",
+        popup=folium.Popup(popup_html, max_width=260),
+        tooltip=f"Bangunan #{sel_bldg['No']} | {sel_bldg.get('Estimasi Mulai Tergenang', '')}",
         icon=folium.Icon(color="purple", icon="home", prefix="fa")
     ).add_to(m)
     folium.Circle(
@@ -630,7 +785,7 @@ with st.sidebar:
 # ==============================================================================
 if gee_aktif and tampilkan_hidrologi and bws is not None:
     st.divider()
-    st.subheader("📊 Evaluasi Kapasitas Palung, Desain Tanggul & Dampak Aset (Standar BWS)")
+    st.subheader("📊 Evaluasi Kapasitas Palung, Prediksi Waktu Genangan & Dampak Aset (BWS)")
 
     st.markdown("##### 1. Perbandingan Kapasitas Palung Eksisting vs. Rencana Desain Konstruksi")
     c1, c2, c3, c4 = st.columns(4)
@@ -650,11 +805,17 @@ if gee_aktif and tampilkan_hidrologi and bws is not None:
     a3.metric("Total Zona Genangan (<2.5m)", f"{bws['luas_gen_ha']} Ha", f"Permukiman: {bws['luas_mukim_ha']} Ha", delta_color="off")
     a4.metric("Lahan Sawah / Pertanian Terancam", f"{bws['luas_sawah_ha']} Ha", "Sektor Irigasi & Pangan", delta_color="off")
 
-    tab1, tab2, tab3 = st.tabs([
+    tab_pred, tab1, tab2, tab3 = st.tabs([
+        "⏱️ Prediksi Jam & Menit Luapan (Prakiraan BMKG 72 Jam)",
         "📋 Tabel Simulasi Debit & Efektivitas Tanggul",
         "📈 Profil Memanjang Sungai (Long Section) & Hidrograf Banjir",
-        "📍 Daftar Koordinat Bangunan Rawan & Ekspor Survei (CSV/GeoJSON)"
+        "📍 Daftar Bangunan & Waktu Mulai Tergenang (Klik untuk Fokus Peta)"
     ])
+
+    with tab_pred:
+        st.caption("Sinkronisasi otomatis data prakiraan cuaca 3-jaman BMKG Desa Dumati dengan kapasitas palung sungai ($Q_{max}$) dan waktu konsentrasi ($T_c$).")
+        df_pred = pd.DataFrame(prediksi_slot_rows)
+        st.dataframe(df_pred, width="stretch", hide_index=True)
 
     with tab1:
         st.dataframe(bws["df_sim"], width="stretch", hide_index=True)
@@ -698,13 +859,13 @@ if gee_aktif and tampilkan_hidrologi and bws is not None:
 
     with tab3:
         if not bws["df_bldg"].empty:
-            st.caption("💡 **Tip Interaktif:** Klik kotak centang di sebelah kiri salah satu baris bangunan di bawah untuk langsung menyorot & memperbesar (zoom) posisi bangunan tersebut di peta atas.")
+            st.caption("💡 **Tip Interaktif:** Klik kotak centang di sebelah kiri salah satu baris bangunan di bawah untuk melihat posisinya di peta atas beserta estimasi jam/menit mulai tergenang.")
             col_dl1, col_dl2 = st.columns(2)
             csv_data = bws["df_bldg"].to_csv(index=False).encode("utf-8")
             col_dl1.download_button(
-                label="📥 Unduh Tabel Koordinat Bangunan (CSV / Excel)",
+                label="📥 Unduh Tabel Bangunan & Prediksi Waktu Genangan (CSV)",
                 data=csv_data,
-                file_name="inventarisasi_bangunan_rawan_banjir_dumati.csv",
+                file_name="prediksi_waktu_genangan_bangunan_dumati.csv",
                 mime="text/csv"
             )
             col_dl2.download_button(
