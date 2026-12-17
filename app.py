@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import requests
 import tempfile
 import zipfile
@@ -77,7 +78,7 @@ def add_ee_layer(folium_map, ee_object, vis_params, name, show=True, opacity=1.0
         st.caption(f"Info layer '{name}': {err}")
 
 # ==============================================================================
-# 3. KONFIGURASI LOKUS, PENYIMPANAN PERMANEN GAMBAR MANUAL & PARAMETER SUNGAI
+# 3. KONFIGURASI LOKUS, PENYIMPANAN PERMANEN GAMBAR MANUAL & PARSER KOORDINAT
 # ==============================================================================
 LAT_LOKUS = 0.658942
 LON_LOKUS = 123.017057
@@ -120,6 +121,40 @@ def simpan_sungai_manual(coords):
     except Exception:
         pass
 
+def parse_teks_koordinat(teks):
+    teks_bersih = teks.strip()
+    if not teks_bersih:
+        return None
+    # Coba parsing langsung sebagai JSON array [[lon, lat], ...]
+    try:
+        data = json.loads(teks_bersih)
+        if isinstance(data, list) and len(data) >= 2:
+            coords = []
+            for item in data:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    x, y = float(item[0]), float(item[1])
+                    # Otomatis tukar jika pengguna menempelkan urutan [lat, lon]
+                    if abs(x) <= 90 and abs(y) > 90:
+                        coords.append([round(y, 6), round(x, 6)])
+                    else:
+                        coords.append([round(x, 6), round(y, 6)])
+            if len(coords) >= 2:
+                return coords
+    except Exception:
+        pass
+
+    # Fallback: parsing baris per baris (contoh: 123.0226, 0.6712 atau 0.6712, 123.0226)
+    coords = []
+    for baris in teks_bersih.splitlines():
+        angka = re.findall(r"[-+]?\d*\.\d+|[-+]?\d+", baris)
+        if len(angka) >= 2:
+            x, y = float(angka[0]), float(angka[1])
+            if abs(x) <= 90 and abs(y) > 90:
+                coords.append([round(y, 6), round(x, 6)])
+            else:
+                coords.append([round(x, 6), round(y, 6)])
+    return coords if len(coords) >= 2 else None
+
 if "manual_river_coords" not in st.session_state:
     st.session_state["manual_river_coords"] = muat_sungai_manual()
 
@@ -131,6 +166,9 @@ if "draw_version" not in st.session_state:
 
 if "sumber_alur_radio" not in st.session_state:
     st.session_state["sumber_alur_radio"] = "Gambar Manual di Peta / Default"
+
+if "force_manual_mode" not in st.session_state:
+    st.session_state["force_manual_mode"] = False
 
 if "selected_bldg" not in st.session_state:
     st.session_state["selected_bldg"] = None
@@ -158,6 +196,11 @@ def baca_shp_sungai_zip(uploaded_zip):
 
 with st.sidebar:
     st.header("⚙️ Parameter Sungai & Kajian")
+
+    if st.session_state.get("force_manual_mode"):
+        st.session_state["sumber_alur_radio"] = "Gambar Manual di Peta / Default"
+        st.session_state["force_manual_mode"] = False
+
     sumber_alur = st.radio(
         "Sumber Garis Alur Sungai:",
         ["Otomatis Lembah Alami (MERIT Hydro)", "Gambar Manual di Peta / Default"],
@@ -166,6 +209,27 @@ with st.sidebar:
 
     if sumber_alur == "Gambar Manual di Peta / Default":
         st.session_state["custom_river_coords"] = st.session_state["manual_river_coords"]
+
+    with st.expander("✍️ Panel Titik Koordinat Sungai (Copy-Paste)", expanded=False):
+        st.caption("Tempel koordinat JSON `[[lon, lat], ...]` atau daftar baris `lon, lat` / `lat, lon` agar garis sungai langsung tergambar:")
+        teks_koordinat_input = st.text_area(
+            "Koordinat Garis Sungai:",
+            value=json.dumps(st.session_state["manual_river_coords"]),
+            height=130,
+            key=f"input_coords_v{st.session_state['draw_version']}"
+        )
+        if st.button("🚀 Terapkan Koordinat ke Peta", use_container_width=True):
+            parsed_coords = parse_teks_koordinat(teks_koordinat_input)
+            if parsed_coords and len(parsed_coords) >= 2:
+                st.session_state["manual_river_coords"] = parsed_coords
+                st.session_state["custom_river_coords"] = parsed_coords
+                st.session_state["force_manual_mode"] = True
+                simpan_sungai_manual(parsed_coords)
+                st.session_state["selected_bldg"] = None
+                st.session_state["draw_version"] += 1
+                st.rerun()
+            else:
+                st.error("Format koordinat tidak valid. Minimal masukkan 2 titik pasangan koordinat.")
 
     uploaded_shp = st.file_uploader(
         "📂 Unggah SHP Sungai (.zip berisi .shp, .shx, .dbf, .prj):",
@@ -177,8 +241,11 @@ with st.sidebar:
             try:
                 shp_coords = baca_shp_sungai_zip(uploaded_shp)
                 if shp_coords and len(shp_coords) >= 2:
+                    st.session_state["manual_river_coords"] = shp_coords
                     st.session_state["custom_river_coords"] = shp_coords
                     st.session_state["last_uploaded_shp"] = uploaded_shp.name
+                    st.session_state["force_manual_mode"] = True
+                    simpan_sungai_manual(shp_coords)
                     st.session_state["selected_bldg"] = None
                     st.session_state["draw_version"] += 1
                     st.rerun()
@@ -196,6 +263,7 @@ with st.sidebar:
         st.session_state["manual_river_coords"] = DEFAULT_RIVER_COORDS
         st.session_state["custom_river_coords"] = DEFAULT_RIVER_COORDS
         st.session_state["last_uploaded_shp"] = None
+        st.session_state["force_manual_mode"] = True
         st.session_state["selected_bldg"] = None
         st.session_state["draw_version"] += 1
         st.rerun()
@@ -881,14 +949,14 @@ if map_output:
 if drawn_coords and len(drawn_coords) >= 2 and drawn_coords != st.session_state["manual_river_coords"]:
     st.session_state["manual_river_coords"] = drawn_coords
     st.session_state["custom_river_coords"] = drawn_coords
-    st.session_state["sumber_alur_radio"] = "Gambar Manual di Peta / Default"
+    st.session_state["force_manual_mode"] = True
     simpan_sungai_manual(drawn_coords)
     st.session_state["selected_bldg"] = None
     st.session_state["draw_version"] += 1
     st.rerun()
 
 with st.sidebar:
-    with st.expander("📋 Koordinat Sungai Aktif (Tersimpan Otomatis)"):
+    with st.expander("📋 Koordinat Sungai Aktif (Salin / Copy)"):
         st.code(json.dumps(active_coords), language="json")
 
 # ==============================================================================
