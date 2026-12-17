@@ -751,20 +751,51 @@ if gee_aktif:
     add_ee_layer(m, zone_med, {"palette": ["#ff8800"]}, "Zona Banjir Sedang (1.5 - 3m)", show=(not level.startswith("AMAN")), opacity=0.55)
     add_ee_layer(m, zone_high, {"palette": ["#ff0000"]}, "Zona Bahaya Tinggi (0 - 1.5m)", show=True, opacity=0.65)
 
-    # Render titik bangunan langsung dari hasil cache (Instan tanpa beban server GEE)
+    # Render titik bangunan dinamis: netral saat aman, menyala saat diklik atau terendam luapan air
     if bws is not None and not bws["df_bldg"].empty:
+        kolom_semp_aktif = bws["kolom_sempadan"]
         fg_bldg = folium.FeatureGroup(name="Titik Bangunan Zona Rawan (<2.5m)", show=True)
         for _, row_b in bws["df_bldg"].iterrows():
-            is_p1 = "Prioritas 1" in str(row_b.get("Kelas Triase Kerentanan", ""))
+            elev_b = float(row_b["Elevasi Relatif HAND (m)"])
+            is_selected = (sel_bldg is not None and sel_bldg["No"] == row_b["No"])
+            is_terendam = (slot_meluap_pertama is not None and puncak_muka_air_m >= elev_b)
+
+            if is_selected:
+                r_dot = 9
+                c_stroke = "#ffffff"
+                c_fill = "#00ffff"
+                op_fill = 1.0
+                status_dot = "DIPILIH"
+            elif is_terendam:
+                selisih_air = puncak_muka_air_m - elev_b
+                r_dot = 6 if selisih_air >= 0.5 else 5
+                c_stroke = "#ffff00"
+                c_fill = "#ff0000" if selisih_air >= 0.5 else "#ff8800"
+                op_fill = 0.95
+                status_dot = f"TERENDAM (+{selisih_air:.2f} m)"
+            else:
+                r_dot = 3.5
+                c_stroke = "#94a3b8"
+                c_fill = "#38bdf8"
+                op_fill = 0.45
+                status_dot = "Aman / Belum Tergenang"
+
+            popup_html = (
+                f"<b>Rumah #{row_b['No']}</b> (HAND {elev_b} m)<br>"
+                f"Status: <b>{status_dot}</b><br>"
+                f"{row_b.get('Jendela Waktu Kritis', '-')} | {kolom_semp_aktif}: {row_b.get(kolom_semp_aktif, '-')}"
+            )
+
             folium.CircleMarker(
                 location=[row_b["Latitude"], row_b["Longitude"]],
-                radius=5 if is_p1 else 4,
-                color="#ffff00" if not level.startswith("AMAN") else "#ffffff",
-                weight=1,
+                radius=r_dot,
+                color=c_stroke,
+                weight=2 if (is_selected or is_terendam) else 1,
                 fill=True,
-                fill_color="#ff0000" if is_p1 else "#ff00ff",
-                fill_opacity=0.85,
-                tooltip=f"Rumah #{row_b['No']} | HAND: {row_b['Elevasi Relatif HAND (m)']} m"
+                fill_color=c_fill,
+                fill_opacity=op_fill,
+                popup=folium.Popup(popup_html, max_width=240),
+                tooltip=f"Rumah #{row_b['No']} | HAND: {elev_b} m | {status_dot}"
             ).add_to(fg_bldg)
         fg_bldg.add_to(m)
 
@@ -788,28 +819,8 @@ folium.CircleMarker(
     tooltip=f"Lokus Pantau ({level})"
 ).add_to(m)
 
-# Marker & pop-up ringkas tanpa reload tile GEE saat baris rumah dipilih
-if sel_bldg:
-    kolom_semp_aktif = bws["kolom_sempadan"] if bws else f"Sempadan {radius_sempadan}m"
-    popup_ringkas = (
-        f"<b>Rumah #{sel_bldg['No']}</b> (HAND {sel_bldg['Elevasi Relatif HAND (m)']} m)<br>"
-        f"{sel_bldg.get('Jendela Waktu Kritis', '-')} | {kolom_semp_aktif}: {sel_bldg.get(kolom_semp_aktif, '-')}"
-    )
-    folium.CircleMarker(
-        location=[sel_bldg["Latitude"], sel_bldg["Longitude"]],
-        radius=10,
-        color="#00ffff",
-        weight=3,
-        fill=True,
-        fill_color="#ff00ff",
-        fill_opacity=0.9,
-        popup=folium.Popup(popup_ringkas, max_width=240),
-        tooltip=f"Rumah #{sel_bldg['No']} • {sel_bldg.get('Kelas Triase Kerentanan', '')}"
-    ).add_to(m)
-
 folium.LayerControl(collapsed=False).add_to(m)
 
-# Key peta dibuat tetap (tanpa menyertakan nomor bangunan) agar tile GEE tidak dimuat ulang
 map_output = st_folium(
     m,
     width=None,
@@ -924,7 +935,7 @@ if gee_aktif and tampilkan_hidrologi and bws is not None:
                 "ℹ️ **Catatan Akurasi Titik Bangunan:** Nilai HAND diturunkan dari **Copernicus DEM GLO-30 (resolusi 30m)** dan tapak atap 2D **Google Open Buildings v3**. "
                 "Daftar ini berfungsi sebagai **triase prioritas survei & evakuasi**, karena belum memperhitungkan elevasi peil lantai bangunan (rumah panggung vs. lantai tanah) maupun drainase mikro setempat."
             )
-            st.caption("💡 **Tip Interaktif:** Klik kotak centang di sebelah kiri salah satu baris bangunan di bawah untuk melihat posisinya di peta atas.")
+            st.caption("💡 **Tip Interaktif:** Klik kotak centang di sebelah kiri salah satu baris bangunan di bawah untuk melihat posisinya menyala di peta atas.")
             col_dl1, col_dl2 = st.columns(2)
             csv_data = bws["df_bldg"].to_csv(index=False).encode("utf-8")
             col_dl1.download_button(
