@@ -50,14 +50,21 @@ except Exception as e:
     gee_aktif = False
     st.warning(f"⚠️ Koneksi GEE belum aktif di Streamlit Secrets ({e}). Hanya panel cuaca BMKG yang aktif.")
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_ee_tile_url(_ee_object, vis_params_json):
+    vis_params = json.loads(vis_params_json)
+    ee_obj = _ee_object
+    if isinstance(ee_obj, ee.FeatureCollection):
+        ee_obj = ee_obj.style(**vis_params)
+        vis_params = {}
+    map_id_dict = ee.Image(ee_obj).getMapId(vis_params)
+    return map_id_dict["tile_fetcher"].url_format
+
 def add_ee_layer(folium_map, ee_object, vis_params, name, show=True, opacity=1.0):
     try:
-        if isinstance(ee_object, ee.FeatureCollection):
-            ee_object = ee_object.style(**vis_params)
-            vis_params = {}
-        map_id_dict = ee.Image(ee_object).getMapId(vis_params)
+        tile_url = get_ee_tile_url(ee_object, json.dumps(vis_params, sort_keys=True))
         folium.raster_layers.TileLayer(
-            tiles=map_id_dict["tile_fetcher"].url_format,
+            tiles=tile_url,
             attr="Google Earth Engine",
             name=name,
             overlay=True,
@@ -199,7 +206,7 @@ with st.sidebar:
             "Simulasi AWAS (Prediksi Hujan Ekstrem 55 mm/jam)"
         ]
     )
-    tampilkan_kontur = st.checkbox("Tampilkan Kontur Lembah 2m", value=True)
+    tampilkan_kontur = st.checkbox("Tampilkan Kontur Lembah 2m (Opsional/Berat)", value=False)
     tampilkan_hidrologi = st.checkbox("Tampilkan Analisis Teknis & Triase Aset", value=True)
 
 # ==============================================================================
@@ -691,7 +698,6 @@ Draw(
 if gee_aktif:
     titik_lokus = ee.Geometry.Point([LON_LOKUS, LAT_LOKUS])
     river_line = ee.Geometry.LineString(active_coords)
-
     roi_kajian = river_line.buffer(800).union(titik_lokus.buffer(1200))
 
     dem = (ee.ImageCollection("COPERNICUS/DEM/GLO30")
@@ -740,29 +746,27 @@ if gee_aktif:
     zone_low = local_hand.gt(3.0).And(local_hand.lte(5.0)).selfMask()
     riparian_buffer = ee.FeatureCollection([ee.Feature(riparian_geom)])
 
-    buildings = ee.FeatureCollection("GOOGLE/Research/open-buildings/v3/polygons").filterBounds(flood_corridor)
-    def check_flooded_building(feat):
-        centroid = feat.geometry().centroid(1)
-        hand_at_bldg = local_hand.reduceRegion(ee.Reducer.first(), centroid, 10).get(local_hand.bandNames().get(0))
-        return ee.Feature(centroid).set({"hand_m": hand_at_bldg})
-
-    bldg_centroids = buildings.map(check_flooded_building).filter(ee.Filter.notNull(["hand_m"]))
-    impacted_buildings = bldg_centroids.filter(ee.Filter.lte("hand_m", 2.5))
-
     add_ee_layer(m, riparian_buffer, {"color": "#ffff00", "fillColor": "#ffff0044"}, f"Sempadan Sungai {radius_sempadan}m (Permen PUPR 28/2015)", show=True, opacity=0.4)
     add_ee_layer(m, zone_low, {"palette": ["#ffff00"]}, "Zona Banjir Ekstrem (3 - 5m)", show=level.startswith("AWAS"), opacity=0.45)
     add_ee_layer(m, zone_med, {"palette": ["#ff8800"]}, "Zona Banjir Sedang (1.5 - 3m)", show=(not level.startswith("AMAN")), opacity=0.55)
     add_ee_layer(m, zone_high, {"palette": ["#ff0000"]}, "Zona Bahaya Tinggi (0 - 1.5m)", show=True, opacity=0.65)
-    add_ee_layer(m, impacted_buildings, {"color": "#ff00ff", "pointSize": 4}, "Titik Bangunan Zona Rawan (<2.5m)", show=True)
 
-    if not level.startswith("AMAN"):
-        add_ee_layer(
-            m,
-            impacted_buildings,
-            {"color": "yellow", "fillColor": "red", "pointSize": 7, "width": 2},
-            "ALERT: Bangunan Prioritas Triase Aktif",
-            show=True
-        )
+    # Render titik bangunan langsung dari hasil cache (Instan tanpa beban server GEE)
+    if bws is not None and not bws["df_bldg"].empty:
+        fg_bldg = folium.FeatureGroup(name="Titik Bangunan Zona Rawan (<2.5m)", show=True)
+        for _, row_b in bws["df_bldg"].iterrows():
+            is_p1 = "Prioritas 1" in str(row_b.get("Kelas Triase Kerentanan", ""))
+            folium.CircleMarker(
+                location=[row_b["Latitude"], row_b["Longitude"]],
+                radius=5 if is_p1 else 4,
+                color="#ffff00" if not level.startswith("AMAN") else "#ffffff",
+                weight=1,
+                fill=True,
+                fill_color="#ff0000" if is_p1 else "#ff00ff",
+                fill_opacity=0.85,
+                tooltip=f"Rumah #{row_b['No']} | HAND: {row_b['Elevasi Relatif HAND (m)']} m"
+            ).add_to(fg_bldg)
+        fg_bldg.add_to(m)
 
     fc_monitor = ee.FeatureCollection([ee.Feature(titik_lokus)])
     add_ee_layer(
