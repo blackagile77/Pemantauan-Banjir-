@@ -1,4 +1,5 @@
 import json
+import os
 import requests
 import tempfile
 import zipfile
@@ -76,13 +77,14 @@ def add_ee_layer(folium_map, ee_object, vis_params, name, show=True, opacity=1.0
         st.caption(f"Info layer '{name}': {err}")
 
 # ==============================================================================
-# 3. KONFIGURASI LOKUS & PARAMETER HIDROLOGI SUNGAI (DUMATI - TALUMELITO)
+# 3. KONFIGURASI LOKUS, PENYIMPANAN PERMANEN GAMBAR MANUAL & PARAMETER SUNGAI
 # ==============================================================================
 LAT_LOKUS = 0.658942
 LON_LOKUS = 123.017057
 KODE_DESA_BMKG = "75.01.10.2010"  # Kode resmi BMKG Desa Dumati, Kec. Telaga Biru
 LABEL_WILAYAH_TAMPILAN = "Koridor Sungai Desa Dumati – Talumelito, Kec. Telaga Biru"
 KECAMATAN_PANTAU = ["Telaga Biru", "Limboto", "Tilango"]
+FILE_MANUAL_RIVER = "saved_manual_river.json"
 
 DEFAULT_RIVER_COORDS = [
     [123.0226, 0.6712],
@@ -100,8 +102,29 @@ DEFAULT_RIVER_COORDS = [
     [123.0150, 0.6500]
 ]
 
+def muat_sungai_manual():
+    if os.path.exists(FILE_MANUAL_RIVER):
+        try:
+            with open(FILE_MANUAL_RIVER, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list) and len(data) >= 2:
+                    return data
+        except Exception:
+            pass
+    return DEFAULT_RIVER_COORDS
+
+def simpan_sungai_manual(coords):
+    try:
+        with open(FILE_MANUAL_RIVER, "w", encoding="utf-8") as f:
+            json.dump(coords, f)
+    except Exception:
+        pass
+
+if "manual_river_coords" not in st.session_state:
+    st.session_state["manual_river_coords"] = muat_sungai_manual()
+
 if "custom_river_coords" not in st.session_state:
-    st.session_state["custom_river_coords"] = DEFAULT_RIVER_COORDS
+    st.session_state["custom_river_coords"] = st.session_state["manual_river_coords"]
 
 if "draw_version" not in st.session_state:
     st.session_state["draw_version"] = 0
@@ -141,6 +164,9 @@ with st.sidebar:
         key="sumber_alur_radio"
     )
 
+    if sumber_alur == "Gambar Manual di Peta / Default":
+        st.session_state["custom_river_coords"] = st.session_state["manual_river_coords"]
+
     uploaded_shp = st.file_uploader(
         "📂 Unggah SHP Sungai (.zip berisi .shp, .shx, .dbf, .prj):",
         type=["zip"],
@@ -162,6 +188,12 @@ with st.sidebar:
                 st.error(f"Gagal membaca file SHP: {err}")
 
     if st.button("Reset ke Garis Default"):
+        if os.path.exists(FILE_MANUAL_RIVER):
+            try:
+                os.remove(FILE_MANUAL_RIVER)
+            except Exception:
+                pass
+        st.session_state["manual_river_coords"] = DEFAULT_RIVER_COORDS
         st.session_state["custom_river_coords"] = DEFAULT_RIVER_COORDS
         st.session_state["last_uploaded_shp"] = None
         st.session_state["selected_bldg"] = None
@@ -529,7 +561,11 @@ elif status["nowcast_aktif"]:
     forecast_list[0]["intensitas_mm_jam"] = max(forecast_list[0]["intensitas_mm_jam"], 35.0)
     forecast_list[0]["cuaca"] = "Nowcast Hujan Lebat BMKG"
 
-active_coords = st.session_state["custom_river_coords"]
+active_coords = (
+    st.session_state["manual_river_coords"]
+    if sumber_alur == "Gambar Manual di Peta / Default"
+    else st.session_state["custom_river_coords"]
+)
 bws = None
 if gee_aktif:
     with st.spinner("Menghitung hidrologi DAS & menyusun triase kerentanan bangunan..."):
@@ -842,15 +878,18 @@ if map_output:
                 drawn_coords = item["geometry"].get("coordinates")
                 break
 
-if drawn_coords and len(drawn_coords) >= 2 and drawn_coords != st.session_state["custom_river_coords"]:
+if drawn_coords and len(drawn_coords) >= 2 and drawn_coords != st.session_state["manual_river_coords"]:
+    st.session_state["manual_river_coords"] = drawn_coords
     st.session_state["custom_river_coords"] = drawn_coords
+    st.session_state["sumber_alur_radio"] = "Gambar Manual di Peta / Default"
+    simpan_sungai_manual(drawn_coords)
     st.session_state["selected_bldg"] = None
     st.session_state["draw_version"] += 1
     st.rerun()
 
 with st.sidebar:
-    with st.expander("📋 Koordinat Sungai Aktif (Simpan Permanen)"):
-        st.code(json.dumps(st.session_state["custom_river_coords"]), language="json")
+    with st.expander("📋 Koordinat Sungai Aktif (Tersimpan Otomatis)"):
+        st.code(json.dumps(active_coords), language="json")
 
 # ==============================================================================
 # 7. PANEL ANALISIS TEKNIS BWS: DAMPAK ASET, PROFIL SUNGAI & DESAIN KONSTRUKSI
