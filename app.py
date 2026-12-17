@@ -660,16 +660,6 @@ sel_bldg = st.session_state.get("selected_bldg")
 if sel_bldg:
     map_center = [sel_bldg["Latitude"], sel_bldg["Longitude"]]
     map_zoom = 19
-    st.info(
-        f"🎯 **Fokus Triase Bangunan #{sel_bldg['No']}** | "
-        f"Koordinat: `{sel_bldg['Latitude']}, {sel_bldg['Longitude']}` | "
-        f"Elevasi Relatif HAND: **{sel_bldg['Elevasi Relatif HAND (m)']} m** | "
-        f"Status: **{sel_bldg.get('Kelas Triase Kerentanan', '-')}** | "
-        f"Tindakan: **{sel_bldg.get('Rekomendasi Verifikasi', '-')}**"
-    )
-    if st.button("🔄 Kembalikan Tampilan Peta ke Seluruh Alur Sungai"):
-        st.session_state["selected_bldg"] = None
-        st.rerun()
 else:
     mid_idx = len(active_coords) // 2
     map_center = [active_coords[mid_idx][1], active_coords[mid_idx][0]]
@@ -791,46 +781,38 @@ folium.CircleMarker(
     fill=True,
     fill_color=border_color,
     fill_opacity=0.9,
-    popup=f"<b>Lokus Pantau ({LABEL_WILAYAH_TAMPILAN})</b><br>Status: {level}<br>Hujan: {hujan} mm"
+    tooltip=f"Lokus Pantau ({level})"
 ).add_to(m)
 
+# Marker & pop-up ringkas tanpa reload tile GEE saat baris rumah dipilih
 if sel_bldg:
     kolom_semp_aktif = bws["kolom_sempadan"] if bws else f"Sempadan {radius_sempadan}m"
-    popup_html = (
-        f"<div style='font-family:sans-serif; min-width:230px;'>"
-        f"<b>🏠 Bangunan Triase #{sel_bldg['No']}</b><br>"
-        f"Elevasi Relatif HAND (30m): <b>{sel_bldg['Elevasi Relatif HAND (m)']} m</b><br>"
-        f"Status Triase: <b>{sel_bldg.get('Kelas Triase Kerentanan', '-')}</b><br>"
-        f"Jendela Waktu Kritis: <b>{sel_bldg.get('Jendela Waktu Kritis', '-')}</b><br>"
-        f"{kolom_semp_aktif}: <b>{sel_bldg.get(kolom_semp_aktif, '-')}</b><br>"
-        f"<hr style='margin:6px 0;'>"
-        f"<span style='font-size:11px; color:#444;'><i>Catatan: Indikasi skrining makro DEM 30m. Wajib verifikasi peil lantai (rumah panggung vs. lantai tanah) & drainase lokal.</i></span>"
-        f"</div>"
+    popup_ringkas = (
+        f"<b>Rumah #{sel_bldg['No']}</b> (HAND {sel_bldg['Elevasi Relatif HAND (m)']} m)<br>"
+        f"{sel_bldg.get('Jendela Waktu Kritis', '-')} | {kolom_semp_aktif}: {sel_bldg.get(kolom_semp_aktif, '-')}"
     )
-    folium.Marker(
+    folium.CircleMarker(
         location=[sel_bldg["Latitude"], sel_bldg["Longitude"]],
-        popup=folium.Popup(popup_html, max_width=280),
-        tooltip=f"Bangunan #{sel_bldg['No']} | {sel_bldg.get('Kelas Triase Kerentanan', '')}",
-        icon=folium.Icon(color="purple", icon="home", prefix="fa")
-    ).add_to(m)
-    folium.Circle(
-        location=[sel_bldg["Latitude"], sel_bldg["Longitude"]],
-        radius=15,
+        radius=10,
         color="#00ffff",
         weight=3,
         fill=True,
-        fill_color="#00ffff",
-        fill_opacity=0.25
+        fill_color="#ff00ff",
+        fill_opacity=0.9,
+        popup=folium.Popup(popup_ringkas, max_width=240),
+        tooltip=f"Rumah #{sel_bldg['No']} • {sel_bldg.get('Kelas Triase Kerentanan', '')}"
     ).add_to(m)
 
 folium.LayerControl(collapsed=False).add_to(m)
 
-bldg_key_suffix = f"_b{sel_bldg['No']}" if sel_bldg else ""
+# Key peta dibuat tetap (tanpa menyertakan nomor bangunan) agar tile GEE tidak dimuat ulang
 map_output = st_folium(
     m,
     width=None,
     height=600,
-    key=f"peta_banjir_v{st.session_state['draw_version']}_s{radius_sempadan}{bldg_key_suffix}",
+    center=map_center,
+    zoom=map_zoom,
+    key=f"peta_banjir_v{st.session_state['draw_version']}_s{radius_sempadan}",
     returned_objects=["all_drawings", "last_active_drawing"]
 )
 
@@ -982,14 +964,14 @@ st.divider()
 with st.expander("📘 Metodologi Hidrologi, Persamaan Hidrolika & Batasan Teknis (Untuk Tinjauan BWS)"):
     st.markdown(f"""
     **1. Parameter & Persamaan Hidrologi-Hidrolika:**
-    * **Debit Puncak Limpasan (Metode Rasional Modifikasi):** $Q = 0,00278 \\cdot C \\cdot I \\cdot A$, dengan koefisien limpasan komposit ($C$) diturunkan secara spasial dari tutupan lahan **ESA WorldCover 10m** (Hutan: $0,25$; Lahan Terbuka/Pertanian: $0,55$; Permukiman/Terbangun: $0,85$).
-    * **Kapasitas Tampung Palung (Persamaan Manning):** $Q_{{\\text{{kap}}}} = \\frac{{1}}{{n}} \\cdot A \\cdot R^{{2/3}} \\cdot S^{{1/2}}$, membandingkan kondisi palung eksisting ($n = {n_manning:.3f}$) terhadap rencana normalisasi/pasangan batu ($n = {n_desain:.3f}$).
-    * **Waktu Konsentrasi & Hidrograf:** Menggunakan **Rumus Kirpich** ($T_c = 0,0195 \\cdot L^{{0,77}} \\cdot S^{{-0,385}}$) yang dipadukan dengan **Hidrograf Satuan Sintetik (HSS) Segitiga SCS** ($T_p = 0,6 T_c$; $T_b = 2,67 T_p$).
-    * **Estimasi Tinggi Luapan Bantaran:** Menggunakan pendekatan *rating curve* penampang meluap berbasis hukum Manning ($h \\propto Q_{{\\text{{luap}}}}^{{0,6}}$) pada lebar efektif dataran banjir.
-    * **Triase Kerentanan Bangunan & Sempadan:** Menggunakan model **HAND (*Height Above Nearest Drainage*)** dari **Copernicus DEM GLO-30** yang ditumpangsusunkan dengan tapak bangunan **Google Open Buildings v3** serta zona penyangga **{radius_sempadan} meter** sesuai **Permen PUPR No. 28/PRT/M/2015** (*{label_sempadan_pilihan}*).
+- **Debit Puncak Limpasan (Metode Rasional Modifikasi):** $Q = 0,00278 \\cdot C \\cdot I \\cdot A$, dengan koefisien limpasan komposit ($C$) diturunkan secara spasial dari tutupan lahan **ESA WorldCover 10m** (Hutan: $0,25$; Lahan Terbuka/Pertanian: $0,55$; Permukiman/Terbangun: $0,85$).
+- **Kapasitas Tampung Palung (Persamaan Manning):** $Q_{{\\text{{kap}}}} = \\frac{{1}}{{n}} \\cdot A \\cdot R^{{2/3}} \\cdot S^{{1/2}}$, membandingkan kondisi palung eksisting ($n = {n_manning:.3f}$) terhadap rencana normalisasi/pasangan batu ($n = {n_desain:.3f}$).
+- **Waktu Konsentrasi & Hidrograf:** Menggunakan **Rumus Kirpich** ($T_c = 0,0195 \\cdot L^{{0,77}} \\cdot S^{{-0,385}}$) yang dipadukan dengan **Hidrograf Satuan Sintetik (HSS) Segitiga SCS** ($T_p = 0,6 T_c$; $T_b = 2,67 T_p$).
+- **Estimasi Tinggi Luapan Bantaran:** Menggunakan pendekatan *rating curve* penampang meluap berbasis hukum Manning ($h \\propto Q_{{\\text{{luap}}}}^{{0,6}}$) pada lebar efektif dataran banjir.
+- **Triase Kerentanan Bangunan & Sempadan:** Menggunakan model **HAND (*Height Above Nearest Drainage*)** dari **Copernicus DEM GLO-30** yang ditumpangsusunkan dengan tapak bangunan **Google Open Buildings v3** serta zona penyangga **{radius_sempadan} meter** sesuai **Permen PUPR No. 28/PRT/M/2015** (*{label_sempadan_pilihan}*).
 
     **2. Ruang Lingkup, Akurasi Titik Rumah & Rekomendasi Tindak Lanjut:**
-    * Sistem ini dirancang sebagai **Instrumen Skrining Cepat (*Rapid Assessment*), Triase Prioritas Aset & Peringatan Dini (*Early Warning*)** berbasis integrasi data satelit dan prakiraan cuaca real-time BMKG (3-jaman & Nowcast).
-    * Karena resolusi spasial DEM global adalah 30 meter dan data tapak bangunan bersifat 2D (belum memuat elevasi peil lantai rumah panggung maupun jaringan drainase mikro), status pada level titik bangunan merepresentasikan **prioritas survei & evakuasi**, bukan kepastian tinggi genangan absolut per rumah.
-    * Untuk tahap **Detail Engineering Design (DED)** dan penetapan elevasi mercu tanggul final, hasil skrining ini direkomendasikan untuk dikalibrasi menggunakan **pengukuran batimetri/potongan melintang terestrial (Total Station/Waterpass)**, data **Pos Duga Air (PDA) & Pos Curah Hujan (PCH) telemetri BWS**, serta pemodelan hidrodinamika 1D/2D (**HEC-RAS**) guna memperhitungkan efek pembendungan hilir (*backwater*).
+- Sistem ini dirancang sebagai **Instrumen Skrining Cepat (*Rapid Assessment*), Triase Prioritas Aset & Peringatan Dini (*Early Warning*)** berbasis integrasi data satelit dan prakiraan cuaca real-time BMKG (3-jaman & Nowcast).
+- Karena resolusi spasial DEM global adalah 30 meter dan data tapak bangunan bersifat 2D (belum memuat elevasi peil lantai rumah panggung maupun jaringan drainase mikro), status pada level titik bangunan merepresentasikan **prioritas survei & evakuasi**, bukan kepastian tinggi genangan absolut per rumah.
+- Untuk tahap **Detail Engineering Design (DED)** dan penetapan elevasi mercu tanggul final, hasil skrining ini direkomendasikan untuk dikalibrasi menggunakan **pengukuran batimetri/potongan melintang terestrial (Total Station/Waterpass)**, data **Pos Duga Air (PDA) & Pos Curah Hujan (PCH) telemetri BWS**, serta pemodelan hidrodinamika 1D/2D (**HEC-RAS**) guna memperhitungkan efek pembendungan hilir (*backwater*).
     """)
