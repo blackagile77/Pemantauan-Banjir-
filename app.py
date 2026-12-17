@@ -843,17 +843,28 @@ if gee_aktif:
         nearest_river_elev = river_elev.focalMean(radius=150, units="meters").unmask(dem)
         local_hand = dem.subtract(nearest_river_elev).max(0).clip(flood_corridor)
         riparian_geom = river_line.buffer(radius_sempadan)
-        add_ee_layer(m, river_fc, {"color": "#00ffff", "width": 4}, "Alur Sungai Kajian (Aktif)", show=True)
 
     zone_high = local_hand.lte(1.5).selfMask()
     zone_med = local_hand.gt(1.5).And(local_hand.lte(3.0)).selfMask()
     zone_low = local_hand.gt(3.0).And(local_hand.lte(5.0)).selfMask()
     riparian_buffer = ee.FeatureCollection([ee.Feature(riparian_geom)])
 
-    add_ee_layer(m, riparian_buffer, {"color": "#ffff00", "fillColor": "#ffff0044"}, f"Sempadan Sungai {radius_sempadan}m (Permen PUPR 28/2015)", show=True, opacity=0.4)
-    add_ee_layer(m, zone_low, {"palette": ["#ffff00"]}, "Zona Banjir Ekstrem (3 - 5m)", show=level.startswith("AWAS"), opacity=0.45)
-    add_ee_layer(m, zone_med, {"palette": ["#ff8800"]}, "Zona Banjir Sedang (1.5 - 3m)", show=(not level.startswith("AMAN")), opacity=0.55)
-    add_ee_layer(m, zone_high, {"palette": ["#ff0000"]}, "Zona Bahaya Tinggi (0 - 1.5m)", show=True, opacity=0.65)
+    add_ee_layer(m, riparian_buffer, {"color": "#ffff00", "fillColor": "#ffff0044"}, f"Sempadan Sungai {radius_sempadan}m (Permen PUPR 28/2015)", show=True, opacity=0.35)
+    add_ee_layer(m, zone_low, {"palette": ["#ffff00"]}, "Zona Banjir Ekstrem (3 - 5m)", show=level.startswith("AWAS"), opacity=0.40)
+    add_ee_layer(m, zone_med, {"palette": ["#ff8800"]}, "Zona Banjir Sedang (1.5 - 3m)", show=(not level.startswith("AMAN")), opacity=0.45)
+    add_ee_layer(m, zone_high, {"palette": ["#ff0000"]}, "Zona Bahaya Tinggi (0 - 1.5m)", show=True, opacity=0.50)
+
+    # Render garis alur sungai aktif di lapisan paling atas menggunakan Folium PolyLine (instan, tanpa cache GEE, tidak tertutup zona merah)
+    if sumber_alur != "Otomatis Lembah Alami (MERIT Hydro)":
+        fg_river = folium.FeatureGroup(name="Alur Sungai Kajian (Aktif)", show=True)
+        folium.PolyLine(
+            locations=[[c[1], c[0]] for c in active_coords],
+            color="#00ffff",
+            weight=4,
+            opacity=0.95,
+            tooltip="Alur Sungai Kajian (Aktif)"
+        ).add_to(fg_river)
+        fg_river.add_to(m)
 
     # Render titik bangunan dinamis: netral saat aman, menyala saat diklik atau terendam luapan air
     if bws is not None and not bws["df_bldg"].empty:
