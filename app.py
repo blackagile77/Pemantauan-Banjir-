@@ -68,7 +68,6 @@ KECAMATAN_PANTAU = ["Telaga Biru", "Limboto", "Tilango"]
 FILE_MANUAL_RIVER = "saved_manual_river.json"
 RADIUS_SKRINING_M = 150
 
-# Garis alur sungai manual hasil digitasi user (122 titik dari hulu ke hilir)
 DEFAULT_RIVER_COORDS = [
     [123.031721, 0.675386], [123.031479, 0.675391], [123.031152, 0.675225],
     [123.031018, 0.674876], [123.030637, 0.674608], [123.030315, 0.674399],
@@ -458,7 +457,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v14_orbit_unlocked_bmkg_3d"):
+def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v15_webgl_motion_and_orbit_fix"):
     coords = list(coords_tuple)
     lons = [c[0] for c in coords]
     lats = [c[1] for c in coords]
@@ -522,7 +521,8 @@ def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v14_orbit_unlocked
 
 def buat_figure_3d_civil_copilot(
     lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords,
-    eksagerasi=1.1, bmkg_rows_3hari=None, q_kap=1.74,
+    eksagerasi=1.1, mode_animasi_3d="loop_kontinu",
+    bmkg_rows_3hari=None, q_kap=1.74,
     intensitas_default=0.0, debit_default=0.0, h_luap_default=0.0
 ):
     ny, nx = z_grid.shape
@@ -629,8 +629,8 @@ def buat_figure_3d_civil_copilot(
     vy /= norm
 
     rng = np.random.default_rng(101)
-    n_particles = 450
-    n_cycle = 40
+    n_particles = 420
+    n_cycle = 36
 
     px_init = rng.uniform(6, nx - 7, size=n_particles)
     py_init = rng.uniform(6, ny - 7, size=n_particles)
@@ -650,7 +650,7 @@ def buat_figure_3d_civil_copilot(
         path_z[step_k] = z_vis[iy, ix] + offset_garis
 
         hit = river_mask[iy, ix]
-        spd = np.where(hit, 0.35, 1.45)
+        spd = np.where(hit, 0.35, 1.55)
         px = np.clip(px + vx[iy, ix] * spd, 2, nx - 3)
         py = np.clip(py + vy[iy, ix] * spd, 2, ny - 3)
 
@@ -686,13 +686,13 @@ def buat_figure_3d_civil_copilot(
         y=p0_y,
         z=p0_z,
         mode="markers",
-        marker=dict(size=2.7, color="#39ff14", opacity=0.98),
+        marker=dict(size=3.0, color="#39ff14", opacity=0.98),
         hoverinfo="skip",
         name="Aliran Air Permukaan"
     )
 
     # 3B. Tetesan Hujan Jatuh dari Langit
-    max_raindrops = 320
+    max_raindrops = 300
     rx_0 = rng.uniform(-0.95, 0.95, size=max_raindrops)
     ry_0 = rng.uniform(-0.95, 0.95, size=max_raindrops)
     rz_phase = rng.uniform(0.0, 1.0, size=max_raindrops)
@@ -705,10 +705,10 @@ def buat_figure_3d_civil_copilot(
             return [None], [None], [None]
         faktor = min(1.0, max(0.08, intensitas_mm / 40.0))
         n_aktif = int(70 + faktor * (max_raindrops - 70))
-        prog = (rz_phase[:n_aktif] + (t_idx * (0.08 + 0.04 * faktor))) % 1.0
+        prog = (rz_phase[:n_aktif] + (t_idx * (0.09 + 0.04 * faktor))) % 1.0
         z_t = z_tanah_all[:n_aktif]
         rz_step = z_top_langit - prog * (z_top_langit - z_t)
-        dz_s = 0.024 + 0.018 * faktor
+        dz_s = 0.025 + 0.018 * faktor
 
         sx, sy, sz = [], [], []
         for k in range(n_aktif):
@@ -723,8 +723,8 @@ def buat_figure_3d_civil_copilot(
         y=r0_y,
         z=r0_z,
         mode="lines",
-        line=dict(color="#38bdf8", width=2.0),
-        opacity=0.82,
+        line=dict(color="#38bdf8", width=2.1),
+        opacity=0.84,
         hoverinfo="skip",
         name="Hujan Turun (Prediksi BMKG)"
     )
@@ -783,79 +783,64 @@ def buat_figure_3d_civil_copilot(
             )
         )
 
-    # TANPA layout=dict(annotations=...) di dalam go.Frame agar orbital rotation bebas 100%!
+    # ==========================================================================
+    # BANGUN FRAMES SESUAI MODE YANG DIPILIH (WEBGL 3D WAJIB redraw=True + args=[None])
+    # ==========================================================================
     frames = []
-    loop_frame_names = []
-    for k in range(n_cycle):
-        fname = f"loop_{k}"
-        loop_frame_names.append(fname)
-        px_k, py_k, pz_k = get_particle_positions(k)
-        rx_k, ry_k, rz_k = get_rain_streaks(k, intensitas_default)
-        frames.append(
-            go.Frame(
-                name=fname,
-                data=[
-                    go.Scatter3d(x=px_k, y=py_k, z=pz_k),
-                    go.Scatter3d(x=rx_k, y=ry_k, z=rz_k),
-                    go.Scatter3d(line=dict(color=warna_awal, width=lebar_awal))
-                ],
-                traces=[particle_trace_idx, rain_trace_idx, river_trace_idx]
-            )
-        )
+    if mode_animasi_3d == "bmkg_72jam":
+        slots_jadwal = bmkg_rows_3hari if bmkg_rows_3hari else [
+            {"Waktu (WITA)": "Saat Ini", "Cuaca BMKG": "Normal", "Hujan (mm/jam)": intensitas_default, "Debit (m³/s)": debit_default}
+        ]
+        step_counter = 0
+        for idx_s, row_s in enumerate(slots_jadwal):
+            i_slot = float(row_s.get("Hujan (mm/jam)", 0.0))
+            q_slot = float(row_s.get("Debit (m³/s)", 0.0))
+            meluap_slot = q_slot > q_kap
+            w_sungai_slot = "#ff2a55" if meluap_slot else ("#f59e0b" if i_slot > 0.1 else "#00f5ff")
+            l_sungai_slot = min(11.5, 5.2 + (q_slot * 0.6))
 
-    bmkg_frame_names = []
-    slider_steps = []
-    slots_jadwal = bmkg_rows_3hari if bmkg_rows_3hari else [
-        {"Waktu (WITA)": "Saat Ini", "Cuaca BMKG": "Normal", "Hujan (mm/jam)": intensitas_default, "Debit (m³/s)": debit_default}
-    ]
-    step_counter = 0
-    for idx_s, row_s in enumerate(slots_jadwal):
-        i_slot = float(row_s.get("Hujan (mm/jam)", 0.0))
-        q_slot = float(row_s.get("Debit (m³/s)", 0.0))
-        w_label = row_s.get("Waktu (WITA)", f"Jam +{idx_s * 3}")
-        meluap_slot = q_slot > q_kap
-        w_sungai_slot = "#ff2a55" if meluap_slot else ("#f59e0b" if i_slot > 0.1 else "#00f5ff")
-        l_sungai_slot = min(11.5, 5.2 + (q_slot * 0.6))
-
-        for sub in range(2):
-            fname = f"bmkg_{idx_s}_{sub}"
-            bmkg_frame_names.append(fname)
-            px_b, py_b, pz_b = get_particle_positions(step_counter)
-            rx_b, ry_b, rz_b = get_rain_streaks(step_counter, i_slot)
-
+            for sub in range(2):
+                px_b, py_b, pz_b = get_particle_positions(step_counter)
+                rx_b, ry_b, rz_b = get_rain_streaks(step_counter, i_slot)
+                frames.append(
+                    go.Frame(
+                        name=f"f{step_counter}",
+                        data=[
+                            go.Scatter3d(x=px_b, y=py_b, z=pz_b),
+                            go.Scatter3d(x=rx_b, y=ry_b, z=rz_b),
+                            go.Scatter3d(line=dict(color=w_sungai_slot, width=l_sungai_slot))
+                        ],
+                        traces=[particle_trace_idx, rain_trace_idx, river_trace_idx]
+                    )
+                )
+                step_counter += 1
+        durasi_frame_ms = 420
+    else:
+        for k in range(n_cycle):
+            px_k, py_k, pz_k = get_particle_positions(k)
+            rx_k, ry_k, rz_k = get_rain_streaks(k, intensitas_default)
             frames.append(
                 go.Frame(
-                    name=fname,
+                    name=f"f{k}",
                     data=[
-                        go.Scatter3d(x=px_b, y=py_b, z=pz_b),
-                        go.Scatter3d(x=rx_b, y=ry_b, z=rz_b),
-                        go.Scatter3d(line=dict(color=w_sungai_slot, width=l_sungai_slot))
+                        go.Scatter3d(x=px_k, y=py_k, z=pz_k),
+                        go.Scatter3d(x=rx_k, y=ry_k, z=rz_k),
+                        go.Scatter3d(line=dict(color=warna_awal, width=lebar_awal))
                     ],
                     traces=[particle_trace_idx, rain_trace_idx, river_trace_idx]
                 )
             )
-            if sub == 0:
-                slider_steps.append(
-                    dict(
-                        label=f"{w_label} ({i_slot:.1f}mm | {q_slot:.2f}m³/s)",
-                        method="animate",
-                        args=[
-                            [fname],
-                            dict(mode="immediate", frame=dict(duration=300, redraw=False), transition=dict(duration=0))
-                        ]
-                    )
-                )
-            step_counter += 1
+        durasi_frame_ms = 240
 
     fig = go.Figure(data=traces, frames=frames)
     fig.update_layout(
-        height=720,
-        margin=dict(l=0, r=0, t=0, b=35),
+        height=700,
+        margin=dict(l=0, r=0, t=0, b=0),
         paper_bgcolor="#ffffff",
-        uirevision="pertahankan_kamera",
+        uirevision="pertahankan_kamera_3d",
         legend=dict(
             x=0.99,
-            y=0.96,
+            y=0.97,
             xanchor="right",
             yanchor="top",
             bgcolor="rgba(255, 255, 255, 0.88)",
@@ -869,6 +854,7 @@ def buat_figure_3d_civil_copilot(
             zaxis=dict(visible=False),
             bgcolor="#ffffff",
             dragmode="orbit",
+            uirevision="pertahankan_kamera_3d",
             camera=dict(
                 eye=dict(x=0.0, y=-1.35, z=1.65),
                 center=dict(x=0.0, y=0.0, z=0.0),
@@ -879,46 +865,31 @@ def buat_figure_3d_civil_copilot(
         updatemenus=[
             dict(
                 type="buttons",
-                direction="down",
+                direction="right",
                 showactive=True,
                 x=0.015,
-                y=0.96,
+                y=0.97,
                 xanchor="left",
                 yanchor="top",
                 bgcolor="rgba(255, 255, 255, 0.95)",
                 bordercolor="#0284c7",
-                font=dict(color="#0f172a", size=11),
+                font=dict(color="#0f172a", size=12),
                 buttons=[
                     dict(
-                        label="▶ Mulai Simulasi (Loop Tanpa Henti)",
+                        label="▶ Mulai Simulasi",
                         method="animate",
                         args=[
-                            loop_frame_names,
+                            None,
                             dict(
-                                frame=dict(duration=280, redraw=False),
+                                frame=dict(duration=durasi_frame_ms, redraw=True),
                                 transition=dict(duration=0),
-                                fromcurrent=False,
-                                mode="immediate",
-                                loop=True
+                                fromcurrent=True,
+                                mode="immediate"
                             )
                         ]
                     ),
                     dict(
-                        label="🌦️ Simulasi Prediksi BMKG (72 Jam)",
-                        method="animate",
-                        args=[
-                            bmkg_frame_names,
-                            dict(
-                                frame=dict(duration=550, redraw=False),
-                                transition=dict(duration=0),
-                                fromcurrent=False,
-                                mode="immediate",
-                                loop=True
-                            )
-                        ]
-                    ),
-                    dict(
-                        label="⏸ Jeda Simulasi",
+                        label="⏸ Jeda",
                         method="animate",
                         args=[
                             [None],
@@ -930,27 +901,6 @@ def buat_figure_3d_civil_copilot(
                         ]
                     )
                 ]
-            )
-        ],
-        sliders=[
-            dict(
-                active=0,
-                yanchor="bottom",
-                xanchor="left",
-                currentvalue=dict(
-                    font=dict(size=11, color="#0f172a"),
-                    prefix="Jadwal BMKG: ",
-                    visible=True,
-                    xanchor="right"
-                ),
-                pad=dict(b=4, t=4),
-                len=0.94,
-                x=0.03,
-                y=0.01,
-                bgcolor="#f1f5f9",
-                bordercolor="#cbd5e1",
-                font=dict(size=9, color="#334155"),
-                steps=slider_steps
             )
         ]
     )
@@ -1293,7 +1243,7 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v14_orbit_unlocked_bmkg_3d_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v15_webgl_motion_and_orbit_fix_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
@@ -1468,18 +1418,31 @@ if gee_aktif and bws is not None:
         df_bmkg_3d = pd.DataFrame(bmkg_rows_3hari)
         st.dataframe(df_bmkg_3d, width="stretch", height=225, hide_index=True)
 
-    # BARIS BAWAH: MODEL TOPOGRAFI 3D + TOMBOL LOOP TANPA HENTI + TOMBOL SIMULASI PREDIKSI BMKG 72 JAM
+    # PILIHAN MODE ANIMASI PETA 3D
+    st.divider()
+    pilihan_mode_3d = st.radio(
+        "Pilih Mode Animasi Peta 3D (Lalu Klik '▶ Mulai Simulasi' di Pojok Kiri Atas Peta 3D):",
+        [
+            "🔄 Simulasi Aliran Kontinu (Loop Tanpa Henti)",
+            "🌦️ Simulasi Mengikuti Prediksi Hujan BMKG (72 Jam)"
+        ],
+        horizontal=True
+    )
+    kode_mode_animasi = "bmkg_72jam" if "BMKG" in pilihan_mode_3d else "loop_kontinu"
+
+    # BARIS BAWAH: MODEL TOPOGRAFI 3D
     try:
         lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
             tuple(tuple(c) for c in active_coords),
             grid_n=220,
-            cache_ver="v14_orbit_unlocked_bmkg_3d"
+            cache_ver="v15_webgl_motion_and_orbit_fix"
         )
         fig_3d = buat_figure_3d_civil_copilot(
             lon_g, lat_g, z_g, rgb_g,
             bws["df_bldg"],
             active_coords,
             eksagerasi=eksagerasi_z,
+            mode_animasi_3d=kode_mode_animasi,
             bmkg_rows_3hari=bmkg_rows_3hari,
             q_kap=bws["Q_kap"],
             intensitas_default=intensitas_puncak_bmkg,
@@ -1488,9 +1451,8 @@ if gee_aktif and bws is not None:
         )
         st.plotly_chart(fig_3d, width="stretch", config={"displayModeBar": True})
         st.caption(
-            f"🎮 **Kontrol Peta 3D:** Klik **▶ Mulai Simulasi (Loop Tanpa Henti)** untuk aliran air bersirkulasi terus-menerus, "
-            f"atau klik **🌦️ Simulasi Prediksi BMKG (72 Jam)** untuk menjalankan simulasi cuaca & debit sesuai jadwal BMKG 3 hari ke depan. "
-            f"Kamera 3D tetap bebas diputar (*orbital rotation*) saat simulasi berjalan."
+            f"🎮 **Petunjuk:** Pilih mode di atas, lalu klik **▶ Mulai Simulasi** di dalam peta 3D. "
+            f"Partikel aliran dan rintik hujan akan bergerak terus tanpa henti dan kamera 3D bebas diputar (*orbital rotation*)."
         )
     except Exception as err_3d:
         st.warning(f"Render medan 3D sedang memuat ulang: {err_3d}")
