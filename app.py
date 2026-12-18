@@ -450,50 +450,43 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=280, cache_ver="v6_dem_asli_tajam"):
+def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v7_birdseye_relief"):
     """
-    Mengambil DEM Copernicus GLO-30 asli via getThumbURL NPY (tanpa zip)
-    dan citra satelit Esri WorldImagery resolusi tinggi (280x280).
+    Mengambil DEM Copernicus GLO-30 asli via sampleRectangle (matriks elevasi float32 murni)
+    dengan pengaman skala dinamis dan citra satelit Esri WorldImagery resolusi tinggi.
     """
     coords = list(coords_tuple)
     lons = [c[0] for c in coords]
     lats = [c[1] for c in coords]
-    pad_lon, pad_lat = 0.0080, 0.0080
+    pad_lon, pad_lat = 0.0085, 0.0085
     min_lon, max_lon = min(lons) - pad_lon, max(lons) + pad_lon
     min_lat, max_lat = min(lats) - pad_lat, max(lats) + pad_lat
+
+    # Hitung skala dinamis agar jumlah piksel sampleRectangle selalu aman (< 30.000 piksel)
+    span_x_m = max((max_lon - min_lon) * 111320.0, 300.0)
+    span_y_m = max((max_lat - min_lat) * 110574.0, 300.0)
+    skala_aman_m = max(30.0, np.sqrt((span_x_m * span_y_m) / 25000.0))
 
     rect = ee.Geometry.Rectangle([min_lon, min_lat, max_lon, max_lat])
     dem_img = (
         ee.ImageCollection("COPERNICUS/DEM/GLO30")
         .select("DEM")
         .mosaic()
-        .resample("bicubic")
+        .reproject(crs="EPSG:4326", scale=float(skala_aman_m))
         .clip(rect)
     )
 
-    # getThumbURL dengan format NPY mengembalikan array NumPy murni (bukan ZIP)
-    dem_url = dem_img.getThumbURL({
-        "region": rect,
-        "dimensions": f"{grid_n}x{grid_n}",
-        "format": "NPY"
-    })
-    resp_dem = requests.get(dem_url, timeout=30)
-    z_raw = np.load(io.BytesIO(resp_dem.content), allow_pickle=False)
-    if z_raw.dtype.names is not None:
-        z_grid = np.array(z_raw[z_raw.dtype.names[0]], dtype=float)
-    else:
-        z_grid = np.array(z_raw, dtype=float)
+    rect_info = dem_img.sampleRectangle(region=rect, defaultValue=0).getInfo()
+    z_raw = np.array(rect_info["properties"]["DEM"], dtype=float)
 
-    if z_grid.ndim == 3:
-        z_grid = z_grid[:, :, 0]
+    z_pil = Image.fromarray(z_raw.astype(np.float32), mode="F").resize((grid_n, grid_n), Image.Resampling.BICUBIC)
+    z_grid = np.array(z_pil, dtype=float)
 
-    # Pastikan grid berbentuk 2D (grid_n x grid_n) dan balik sumbu Y (index 0 = Selatan, akhir = Utara)
     z_med = float(np.nanmedian(z_grid))
     z_grid = np.nan_to_num(z_grid, nan=z_med)
     z_grid = np.flipud(z_grid)
-    z_grid = gaussian_filter(z_grid, sigma=0.6)
+    z_grid = gaussian_filter(z_grid, sigma=0.8)
 
-    # Ambil citra satelit Esri WorldImagery resolusi tinggi
     esri_export_url = (
         "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export"
         f"?bbox={min_lon},{min_lat},{max_lon},{max_lat}"
@@ -523,34 +516,31 @@ def ambil_model_medan_3d(coords_tuple, grid_n=280, cache_ver="v6_dem_asli_tajam"
 
     return lon_grid, lat_grid, z_grid, rgb_arr
 
+
 def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords, eksagerasi=1.4, ada_luapan=False):
     """
-    Merender model topografi 3D tegak simetris (tidak miring) dengan kontur bukit-lembah asli
-    dan jejak aliran air hijau yang mengalir mengikuti cekungan lembah menuju TITIK KONTROL.
+    Merender model topografi 3D dari sudut pandang miring atas (bird's-eye oblique)
+    dengan rasio tinggi bukit-lembah proporsional dan aliran air hijau berkumpul di dasar lembah.
     """
     ny, nx = z_grid.shape
     z_min = float(np.nanmin(z_grid))
     z_max = float(np.nanmax(z_grid))
+    z_range = max(z_max - z_min, 1.0)
 
-    # Gunakan koordinat meter lokal (X_m, Y_m, Z_m) agar tidak terjadi distorsi miring derajat lat/lon
-    lon_c = float(np.mean(lon_grid))
-    lat_c = float(np.mean(lat_grid))
-    x_m = (lon_grid - lon_c) * 111320.0 * np.cos(np.radians(lat_c))
-    y_m = (lat_grid - lat_c) * 110574.0
+    x_norm = np.linspace(-1.0, 1.0, nx)
+    y_norm = np.linspace(-1.0, 1.0, ny)
+    x_mesh, y_mesh = np.meshgrid(x_norm, y_norm)
 
-    # Skala tinggi Z nyata dikalikan eksagerasi
-    z_m = (z_grid - z_min) * (eksagerasi * 2.5)
-    z_vis_range = max(float(np.max(z_m)), 10.0)
-    offset_garis = max(1.2, z_vis_range * 0.015)
+    z_norm = (z_grid - z_min) / z_range
+    z_vis = z_norm * (0.42 * eksagerasi)
+    offset_garis = 0.008
 
-    # Tekstur satelit tajam
     pil_quant = Image.fromarray(rgb_arr).quantize(colors=256, method=Image.Quantize.MEDIANCUT)
     idx_color = np.array(pil_quant, dtype=float)
     pal = np.array(pil_quant.getpalette()[:256 * 3]).reshape(-1, 3)
     colorscale = [[i / max(len(pal) - 1, 1), f"rgb({r},{g},{b})"] for i, (r, g, b) in enumerate(pal)]
 
-    # Simulasi aliran air menuruni gradien lembah
-    z_hydro = gaussian_filter(z_grid, sigma=1.5)
+    z_hydro = gaussian_filter(z_grid, sigma=1.4)
     dz_dy, dz_dx = np.gradient(z_hydro)
     vx = -dz_dx
     vy = -dz_dy
@@ -559,24 +549,24 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
     vy /= norm
 
     rng = np.random.default_rng(101)
-    n_particles = 750
-    n_steps = 30
-    px = rng.uniform(5, nx - 6, size=n_particles)
-    py = rng.uniform(5, ny - 6, size=n_particles)
+    n_particles = 850
+    n_steps = 32
+    px = rng.uniform(4, nx - 5, size=n_particles)
+    py = rng.uniform(4, ny - 5, size=n_particles)
 
     trajs_x, trajs_y, trajs_z = [], [], []
     for _ in range(n_steps):
         ix = np.clip(np.round(px).astype(int), 0, nx - 1)
         iy = np.clip(np.round(py).astype(int), 0, ny - 1)
-        trajs_x.append(x_m[iy, ix])
-        trajs_y.append(y_m[iy, ix])
-        trajs_z.append(z_m[iy, ix] + offset_garis)
-        px = np.clip(px + vx[iy, ix] * 1.4, 2, nx - 3)
-        py = np.clip(py + vy[iy, ix] * 1.4, 2, ny - 3)
+        trajs_x.append(x_mesh[iy, ix])
+        trajs_y.append(y_mesh[iy, ix])
+        trajs_z.append(z_vis[iy, ix] + offset_garis)
+        px = np.clip(px + vx[iy, ix] * 1.2, 2, nx - 3)
+        py = np.clip(py + vy[iy, ix] * 1.2, 2, ny - 3)
 
     tail_x, tail_y, tail_z = [], [], []
     for p_i in range(n_particles):
-        for s_i in range(max(0, n_steps - 10), n_steps):
+        for s_i in range(max(0, n_steps - 9), n_steps):
             tail_x.append(trajs_x[s_i][p_i])
             tail_y.append(trajs_y[s_i][p_i])
             tail_z.append(trajs_z[s_i][p_i])
@@ -585,17 +575,17 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         tail_z.append(None)
 
     surface_trace = go.Surface(
-        x=x_m,
-        y=y_m,
-        z=z_m,
+        x=x_mesh,
+        y=y_mesh,
+        z=z_vis,
         surfacecolor=idx_color,
         colorscale=colorscale,
         cmin=0,
         cmax=len(pal) - 1,
         showscale=False,
-        lighting=dict(ambient=0.65, diffuse=0.70, roughness=0.80, specular=0.08),
-        lightposition=dict(x=300, y=500, z=600),
-        hovertemplate="X: %{x:.0f} m<br>Y: %{y:.0f} m<br>Elevasi Asli: %{customdata:.1f} mdpl<extra></extra>",
+        lighting=dict(ambient=0.68, diffuse=0.72, roughness=0.78, specular=0.08),
+        lightposition=dict(x=1.5, y=2.0, z=2.5),
+        hovertemplate="Elevasi Asli: %{customdata:.1f} mdpl<extra></extra>",
         customdata=z_grid
     )
 
@@ -604,7 +594,7 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         y=tail_y,
         z=tail_z,
         mode="lines",
-        line=dict(color="#00ff33", width=2.5),
+        line=dict(color="#00ff33", width=2.4),
         opacity=0.85,
         hoverinfo="skip",
         name="Aliran Limpasan Lembah"
@@ -615,7 +605,7 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         y=trajs_y[0],
         z=trajs_z[0],
         mode="markers",
-        marker=dict(size=2.4, color="#39ff14", opacity=0.95),
+        marker=dict(size=2.3, color="#39ff14", opacity=0.95),
         hoverinfo="skip",
         name="Partikel Hujan"
     )
@@ -626,9 +616,9 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
     iy_end = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - r_lats[-1])), 0, ny - 1))
 
     ctrl_trace = go.Scatter3d(
-        x=[x_m[iy_end, ix_end]],
-        y=[y_m[iy_end, ix_end]],
-        z=[z_m[iy_end, ix_end] + offset_garis * 2.5],
+        x=[x_mesh[iy_end, ix_end]],
+        y=[y_mesh[iy_end, ix_end]],
+        z=[z_vis[iy_end, ix_end] + offset_garis * 2.2],
         mode="markers+text",
         marker=dict(size=6.0, color="#dc2626", symbol="square"),
         text=["TITIK KONTROL"],
@@ -647,9 +637,9 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
             for _, rb in df_risk.iterrows():
                 ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - rb["Longitude"])), 0, nx - 1))
                 iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - rb["Latitude"])), 0, ny - 1))
-                bx_list.append(x_m[iy, ix])
-                by_list.append(y_m[iy, ix])
-                bz_list.append(z_m[iy, ix] + offset_garis * 1.8)
+                bx_list.append(x_mesh[iy, ix])
+                by_list.append(y_mesh[iy, ix])
+                bz_list.append(z_vis[iy, ix] + offset_garis * 1.5)
                 b_colors.append("#ff0000" if rb["_warna"] == "MERAH" else "#ff8800")
                 b_texts.append(f"Rumah Terdampak #{rb['No']} ({rb['Latitude']:.6f}, {rb['Longitude']:.6f})")
 
@@ -677,7 +667,7 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
 
     fig = go.Figure(data=traces, frames=frames)
     fig.update_layout(
-        height=650,
+        height=660,
         margin=dict(l=0, r=0, t=0, b=0),
         paper_bgcolor="#ffffff",
         showlegend=False,
@@ -686,10 +676,9 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
             yaxis=dict(visible=False),
             zaxis=dict(visible=False),
             bgcolor="#ffffff",
-            # Kamera menghadap lurus dari selatan ke utara (tegak simetris, tidak miring)
             camera=dict(
-                eye=dict(x=0.0, y=-1.35, z=1.10),
-                center=dict(x=0.0, y=0.0, z=-0.05),
+                eye=dict(x=0.0, y=-1.35, z=1.65),
+                center=dict(x=0.0, y=0.0, z=0.0),
                 up=dict(x=0.0, y=0.0, z=1.0)
             ),
             aspectmode="data"
@@ -1063,7 +1052,7 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v6_dem_asli_tajam_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v7_birdseye_relief_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
@@ -1202,12 +1191,12 @@ if gee_aktif and bws is not None:
         </div>
         """, unsafe_allow_html=True)
 
-    # BARIS BAWAH: MODEL TOPOGRAFI 3D RESOLUSI TINGGI (280x280) + ESRI IMAGERY + STREAMLINES
+    # BARIS BAWAH: MODEL TOPOGRAFI 3D RESOLUSI TINGGI (220x220) + ESRI IMAGERY + STREAMLINES
     try:
         lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
             tuple(tuple(c) for c in active_coords),
-            grid_n=280,
-            cache_ver="v6_dem_asli_tajam"
+            grid_n=220,
+            cache_ver="v7_birdseye_relief"
         )
         fig_3d = buat_figure_3d_civil_copilot(
             lon_g, lat_g, z_g, rgb_g,
@@ -1217,7 +1206,10 @@ if gee_aktif and bws is not None:
             ada_luapan=(puncak_muka_air_m > 0)
         )
         st.plotly_chart(fig_3d, width="stretch", config={"displayModeBar": True})
-        st.caption("🧭 **Kontrol 3D:** Klik & geser untuk memutar sudut pandang lembah 3D | Gulir (*scroll*) untuk zoom | Tekan **▶ Simulasi Aliran Air** untuk melihat lintasan partikel limpasan hijau menuju palung sungai.")
+        st.caption(
+            f"🧭 **Rentang Elevasi Topografi GEE:** {np.nanmin(z_g):.1f} mdpl (lembah hilir) s/d {np.nanmax(z_g):.1f} mdpl (punggung bukit) | "
+            "Klik & geser untuk memutar sudut pandang lembah 3D | Gulir (*scroll*) untuk zoom | Tekan **▶ Simulasi Aliran Air**."
+        )
     except Exception as err_3d:
         st.warning(f"Render medan 3D sedang memuat ulang: {err_3d}")
 
