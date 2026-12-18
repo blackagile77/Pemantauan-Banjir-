@@ -57,31 +57,6 @@ except Exception as e:
     gee_aktif = False
     st.warning(f"⚠️ Koneksi GEE belum aktif di Streamlit Secrets ({e}). Hanya panel cuaca BMKG yang aktif.")
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def get_ee_tile_url(_ee_object, vis_params_json, geom_sig=""):
-    vis_params = json.loads(vis_params_json)
-    ee_obj = _ee_object
-    if isinstance(ee_obj, ee.FeatureCollection):
-        ee_obj = ee_obj.style(**vis_params)
-        vis_params = {}
-    map_id_dict = ee.Image(ee_obj).getMapId(vis_params)
-    return map_id_dict["tile_fetcher"].url_format
-
-def add_ee_layer(folium_map, ee_object, vis_params, name, show=True, opacity=1.0, geom_sig=""):
-    try:
-        tile_url = get_ee_tile_url(ee_object, json.dumps(vis_params, sort_keys=True), geom_sig)
-        folium.raster_layers.TileLayer(
-            tiles=tile_url,
-            attr="Google Earth Engine",
-            name=name,
-            overlay=True,
-            control=True,
-            show=show,
-            opacity=opacity
-        ).add_to(folium_map)
-    except Exception as err:
-        st.caption(f"Info layer '{name}': {err}")
-
 # ==============================================================================
 # 3. KONFIGURASI LOKUS, KORIDOR SKRINING 150M & FUNGSI HIDROLIKA
 # ==============================================================================
@@ -479,7 +454,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v8_custom_river_122pts"):
+def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v9_full_river_houses_streamlines"):
     """
     Mengambil DEM Copernicus GLO-30 asli via sampleRectangle (matriks elevasi float32 murni)
     dengan pengaman skala dinamis dan citra satelit Esri WorldImagery resolusi tinggi.
@@ -547,8 +522,10 @@ def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v8_custom_river_12
 
 def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords, eksagerasi=1.1, ada_luapan=False):
     """
-    Merender model topografi 3D dari sudut pandang miring atas (bird's-eye oblique)
-    dengan proporsi tinggi bukit-lembah natural dan aliran air hijau berkumpul di dasar lembah.
+    Merender model topografi 3D lengkap dengan:
+    1. Alur sungai utama (cyan terang) dari hulu ke hilir menempel di lembah
+    2. Jejak alur aliran air hujan hijau utuh (75 langkah) dari puncak/lereng bukit hingga bermuara ke sungai
+    3. Seluruh titik rumah dalam jangkauan koridor 150 m (Biru=Aman, Oranye=Waspada, Merah=Terdampak)
     """
     ny, nx = z_grid.shape
     z_min = float(np.nanmin(z_grid))
@@ -563,44 +540,11 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
     z_vis = z_norm * (0.30 * eksagerasi)
     offset_garis = 0.006
 
+    # 1. Tekstur Permukaan Satelit
     pil_quant = Image.fromarray(rgb_arr).quantize(colors=256, method=Image.Quantize.MEDIANCUT)
     idx_color = np.array(pil_quant, dtype=float)
     pal = np.array(pil_quant.getpalette()[:256 * 3]).reshape(-1, 3)
     colorscale = [[i / max(len(pal) - 1, 1), f"rgb({r},{g},{b})"] for i, (r, g, b) in enumerate(pal)]
-
-    z_hydro = gaussian_filter(z_grid, sigma=1.4)
-    dz_dy, dz_dx = np.gradient(z_hydro)
-    vx = -dz_dx
-    vy = -dz_dy
-    norm = np.hypot(vx, vy) + 1e-8
-    vx /= norm
-    vy /= norm
-
-    rng = np.random.default_rng(101)
-    n_particles = 850
-    n_steps = 32
-    px = rng.uniform(4, nx - 5, size=n_particles)
-    py = rng.uniform(4, ny - 5, size=n_particles)
-
-    trajs_x, trajs_y, trajs_z = [], [], []
-    for _ in range(n_steps):
-        ix = np.clip(np.round(px).astype(int), 0, nx - 1)
-        iy = np.clip(np.round(py).astype(int), 0, ny - 1)
-        trajs_x.append(x_mesh[iy, ix])
-        trajs_y.append(y_mesh[iy, ix])
-        trajs_z.append(z_vis[iy, ix] + offset_garis)
-        px = np.clip(px + vx[iy, ix] * 1.2, 2, nx - 3)
-        py = np.clip(py + vy[iy, ix] * 1.2, 2, ny - 3)
-
-    tail_x, tail_y, tail_z = [], [], []
-    for p_i in range(n_particles):
-        for s_i in range(max(0, n_steps - 9), n_steps):
-            tail_x.append(trajs_x[s_i][p_i])
-            tail_y.append(trajs_y[s_i][p_i])
-            tail_z.append(trajs_z[s_i][p_i])
-        tail_x.append(None)
-        tail_y.append(None)
-        tail_z.append(None)
 
     surface_trace = go.Surface(
         x=x_mesh,
@@ -617,15 +561,117 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         customdata=z_grid
     )
 
-    stream_tail_trace = go.Scatter3d(
-        x=tail_x,
-        y=tail_y,
-        z=tail_z,
+    # 2. Alur Sungai Utama (122 Titik Manual) menempel di atas kontur DEM
+    r_lons = np.array([c[0] for c in active_coords], dtype=float)
+    r_lats = np.array([c[1] for c in active_coords], dtype=float)
+    riv_x, riv_y, riv_z, riv_elev_txt = [], [], [], []
+    riv_ix_list, riv_iy_list = [], []
+
+    for r_lon, r_lat in zip(r_lons, r_lats):
+        ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - r_lon)), 0, nx - 1))
+        iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - r_lat)), 0, ny - 1))
+        riv_ix_list.append(ix)
+        riv_iy_list.append(iy)
+        riv_x.append(x_mesh[iy, ix])
+        riv_y.append(y_mesh[iy, ix])
+        riv_z.append(z_vis[iy, ix] + offset_garis * 1.4)
+        riv_elev_txt.append(f"Alur Sungai Utama ({r_lat:.5f}, {r_lon:.5f}) | Elev: {z_grid[iy, ix]:.1f} mdpl")
+
+    river_line_trace = go.Scatter3d(
+        x=riv_x,
+        y=riv_y,
+        z=riv_z,
         mode="lines",
-        line=dict(color="#00ff33", width=2.4),
-        opacity=0.85,
+        line=dict(color="#00f5ff", width=5.5),
+        opacity=0.98,
+        text=riv_elev_txt,
+        hovertemplate="%{text}<extra></extra>",
+        name="Garis Alur Sungai Utama"
+    )
+
+    # Titik Hulu Sungai & Titik Kontrol (Hilir)
+    hulu_trace = go.Scatter3d(
+        x=[riv_x[0]],
+        y=[riv_y[0]],
+        z=[riv_z[0] + offset_garis * 1.5],
+        mode="markers+text",
+        marker=dict(size=5.5, color="#0284c7", symbol="diamond"),
+        text=["HULU SUNGAI"],
+        textposition="top center",
+        textfont=dict(color="#0369a1", size=10, family="Arial Black"),
+        name="Hulu Sungai"
+    )
+
+    ctrl_trace = go.Scatter3d(
+        x=[riv_x[-1]],
+        y=[riv_y[-1]],
+        z=[riv_z[-1] + offset_garis * 2.0],
+        mode="markers+text",
+        marker=dict(size=6.0, color="#dc2626", symbol="square"),
+        text=["TITIK KONTROL (HILIR)"],
+        textposition="bottom right",
+        textfont=dict(color="#dc2626", size=10, family="Arial Black"),
+        name="Titik Kontrol"
+    )
+
+    # 3. Simulasi Alur Limpasan Air Hujan Hijau Utuh dari Lereng Bukit Sampai ke Sungai
+    # Buat gradien hidrologis yang ditarik ringan menuju palung sungai agar aliran jelas bermuara ke sungai
+    z_hydro = gaussian_filter(z_grid, sigma=1.6)
+    river_mask = np.zeros((ny, nx), dtype=bool)
+    for ix_r, iy_r in zip(riv_ix_list, riv_iy_list):
+        river_mask[max(0, iy_r - 1):min(ny, iy_r + 2), max(0, ix_r - 1):min(nx, ix_r + 2)] = True
+
+    dz_dy, dz_dx = np.gradient(z_hydro)
+    vx = -dz_dx
+    vy = -dz_dy
+    norm = np.hypot(vx, vy) + 1e-8
+    vx /= norm
+    vy /= norm
+
+    rng = np.random.default_rng(101)
+    n_particles = 520
+    n_steps = 75
+    px = rng.uniform(5, nx - 6, size=n_particles)
+    py = rng.uniform(5, ny - 6, size=n_particles)
+
+    trajs_x, trajs_y, trajs_z = [], [], []
+    reached_river = np.zeros(n_particles, dtype=bool)
+
+    for _ in range(n_steps):
+        ix = np.clip(np.round(px).astype(int), 0, nx - 1)
+        iy = np.clip(np.round(py).astype(int), 0, ny - 1)
+        trajs_x.append(x_mesh[iy, ix])
+        trajs_y.append(y_mesh[iy, ix])
+        trajs_z.append(z_vis[iy, ix] + offset_garis)
+
+        # Jika partikel sudah menyentuh palung sungai utama, berhenti di sungai
+        hit_now = river_mask[iy, ix]
+        reached_river = reached_river | hit_now
+        step_speed = np.where(reached_river, 0.0, 1.35)
+
+        px = np.clip(px + vx[iy, ix] * step_speed, 2, nx - 3)
+        py = np.clip(py + vy[iy, ix] * step_speed, 2, ny - 3)
+
+    # Gambar jejak alur penuh (dari titik jatuh hujan di bukit hingga masuk ke sungai)
+    full_flow_x, full_flow_y, full_flow_z = [], [], []
+    for p_i in range(n_particles):
+        for s_i in range(0, n_steps, 2):
+            full_flow_x.append(trajs_x[s_i][p_i])
+            full_flow_y.append(trajs_y[s_i][p_i])
+            full_flow_z.append(trajs_z[s_i][p_i])
+        full_flow_x.append(None)
+        full_flow_y.append(None)
+        full_flow_z.append(None)
+
+    stream_full_trace = go.Scatter3d(
+        x=full_flow_x,
+        y=full_flow_y,
+        z=full_flow_z,
+        mode="lines",
+        line=dict(color="#16a34a", width=2.0),
+        opacity=0.68,
         hoverinfo="skip",
-        name="Aliran Limpasan Lembah"
+        name="Alur Aliran Hujan ke Sungai"
     )
 
     particle_trace = go.Scatter3d(
@@ -633,56 +679,62 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         y=trajs_y[0],
         z=trajs_z[0],
         mode="markers",
-        marker=dict(size=2.3, color="#39ff14", opacity=0.95),
+        marker=dict(size=2.6, color="#39ff14", opacity=0.98),
         hoverinfo="skip",
-        name="Partikel Hujan"
+        name="Titik Air Hujan"
     )
 
-    r_lons = [c[0] for c in active_coords]
-    r_lats = [c[1] for c in active_coords]
-    ix_end = int(np.clip(np.argmin(np.abs(lon_grid[0] - r_lons[-1])), 0, nx - 1))
-    iy_end = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - r_lats[-1])), 0, ny - 1))
-
-    ctrl_trace = go.Scatter3d(
-        x=[x_mesh[iy_end, ix_end]],
-        y=[y_mesh[iy_end, ix_end]],
-        z=[z_vis[iy_end, ix_end] + offset_garis * 2.2],
-        mode="markers+text",
-        marker=dict(size=6.0, color="#dc2626", symbol="square"),
-        text=["TITIK KONTROL"],
-        textposition="middle right",
-        textfont=dict(color="#dc2626", size=11, family="Arial Black"),
-        name="Titik Kontrol"
-    )
-
-    traces = [surface_trace, stream_tail_trace, particle_trace, ctrl_trace]
+    traces = [surface_trace, stream_full_trace, particle_trace, river_line_trace, hulu_trace, ctrl_trace]
     particle_trace_idx = 2
 
+    # 4. Seluruh Titik Rumah dalam Jangkauan Koridor 150 m (Aman, Waspada, & Terdampak)
     if df_bldg is not None and not df_bldg.empty:
-        df_risk = df_bldg[df_bldg["_warna"].isin(["MERAH", "ORANYE"])]
-        if not df_risk.empty:
-            bx_list, by_list, bz_list, b_colors, b_texts = [], [], [], [], []
-            for _, rb in df_risk.iterrows():
-                ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - rb["Longitude"])), 0, nx - 1))
-                iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - rb["Latitude"])), 0, ny - 1))
-                bx_list.append(x_mesh[iy, ix])
-                by_list.append(y_mesh[iy, ix])
-                bz_list.append(z_vis[iy, ix] + offset_garis * 1.5)
-                b_colors.append("#ff0000" if rb["_warna"] == "MERAH" else "#ff8800")
-                b_texts.append(f"Rumah Terdampak #{rb['No']} ({rb['Latitude']:.6f}, {rb['Longitude']:.6f})")
+        bx_list, by_list, bz_list, b_colors, b_sizes, b_texts = [], [], [], [], [], []
+        for _, rb in df_bldg.iterrows():
+            ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - rb["Longitude"])), 0, nx - 1))
+            iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - rb["Latitude"])), 0, ny - 1))
+            w_kat = rb.get("_warna", "BIRU")
 
-            traces.append(
-                go.Scatter3d(
-                    x=bx_list,
-                    y=by_list,
-                    z=bz_list,
-                    mode="markers",
-                    marker=dict(size=5.0, color=b_colors, opacity=0.95),
-                    text=b_texts,
-                    hovertemplate="%{text}<extra></extra>",
-                    name="Rumah Terdampak"
-                )
+            bx_list.append(x_mesh[iy, ix])
+            by_list.append(y_mesh[iy, ix])
+            bz_list.append(z_vis[iy, ix] + offset_garis * 1.6)
+
+            if w_kat == "MERAH":
+                b_colors.append("#ff0000")
+                b_sizes.append(5.5)
+                status_str = "TERDAMPAK LUAPAN"
+            elif w_kat == "ORANYE":
+                b_colors.append("#ff8800")
+                b_sizes.append(4.8)
+                status_str = "WASPADA / BANTARAN"
+            else:
+                b_colors.append("#38bdf8")
+                b_sizes.append(3.8)
+                status_str = "AMAN (Koridor 150m)"
+
+            b_texts.append(
+                f"Rumah #{rb['No']} [{status_str}]<br>"
+                f"Koordinat: {rb['Latitude']:.6f}, {rb['Longitude']:.6f}<br>"
+                f"Jarak ke Sungai: {rb['Jarak Sungai (m)']} m"
             )
+
+        traces.append(
+            go.Scatter3d(
+                x=bx_list,
+                y=by_list,
+                z=bz_list,
+                mode="markers",
+                marker=dict(
+                    size=b_sizes,
+                    color=b_colors,
+                    opacity=0.95,
+                    line=dict(color="#ffffff", width=0.6)
+                ),
+                text=b_texts,
+                hovertemplate="%{text}<extra></extra>",
+                name="Titik Rumah Koridor 150m"
+            )
+        )
 
     frames = [
         go.Frame(
@@ -695,10 +747,19 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
 
     fig = go.Figure(data=traces, frames=frames)
     fig.update_layout(
-        height=660,
+        height=680,
         margin=dict(l=0, r=0, t=0, b=0),
         paper_bgcolor="#ffffff",
-        showlegend=False,
+        legend=dict(
+            x=0.99,
+            y=0.98,
+            xanchor="right",
+            yanchor="top",
+            bgcolor="rgba(255, 255, 255, 0.88)",
+            bordercolor="#cbd5e1",
+            borderwidth=1,
+            font=dict(size=11, color="#0f172a")
+        ),
         scene=dict(
             xaxis=dict(visible=False),
             yaxis=dict(visible=False),
@@ -726,7 +787,7 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
                     dict(
                         label="▶ Simulasi Aliran Air",
                         method="animate",
-                        args=[None, dict(frame=dict(duration=120, redraw=True), fromcurrent=True, mode="immediate")]
+                        args=[None, dict(frame=dict(duration=110, redraw=True), fromcurrent=True, mode="immediate")]
                     ),
                     dict(
                         label="⏸ Jeda",
@@ -740,10 +801,6 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
     return fig
 
 def buat_grafik_penampang_melintang(bentuk, b_w, h_b, h_air_sekarang, h_air_maks):
-    """
-    Membuat grafik penampang melintang saluran (Sección transversal) lengkap dengan
-    arsiran muka air biru, garis ambang kritis merah putus-putus, dan rata-rata bergerak.
-    """
     fig, ax = plt.subplots(figsize=(5.5, 4.0))
     fig.patch.set_facecolor("#ffffff")
     ax.set_facecolor("#ffffff")
@@ -1080,12 +1137,12 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v8_custom_river_122pts_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v9_full_river_houses_streamlines_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
 if gee_aktif:
-    with st.spinner("Memuat model topografi 3D resolusi tinggi, penampang melintang & skrining rumah koridor 150m..."):
+    with st.spinner("Memuat model topografi 3D resolusi tinggi, alur sungai utama & titik rumah koridor 150m..."):
         bws = analisis_lengkap_bws(
             bentuk_penampang, b_width, h_bank, n_manning,
             b_desain, h_tanggul, n_desain,
@@ -1219,12 +1276,12 @@ if gee_aktif and bws is not None:
         </div>
         """, unsafe_allow_html=True)
 
-    # BARIS BAWAH: MODEL TOPOGRAFI 3D RESOLUSI TINGGI (220x220) + ESRI IMAGERY + STREAMLINES
+    # BARIS BAWAH: MODEL TOPOGRAFI 3D + ALUR SUNGAI UTAMA + JEJAK LIMPASAN HUJAN + TITIK RUMAH 150M
     try:
         lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
             tuple(tuple(c) for c in active_coords),
             grid_n=220,
-            cache_ver="v8_custom_river_122pts"
+            cache_ver="v9_full_river_houses_streamlines"
         )
         fig_3d = buat_figure_3d_civil_copilot(
             lon_g, lat_g, z_g, rgb_g,
@@ -1235,8 +1292,10 @@ if gee_aktif and bws is not None:
         )
         st.plotly_chart(fig_3d, width="stretch", config={"displayModeBar": True})
         st.caption(
-            f"🧭 **Rentang Elevasi Topografi GEE:** {np.nanmin(z_g):.1f} mdpl (lembah hilir) s/d {np.nanmax(z_g):.1f} mdpl (punggung bukit) | "
-            f"Panjang alur sungai manual: {bws['L_m']:.0f} m (122 titik) | Klik & geser untuk memutar sudut pandang 3D | Tekan **▶ Simulasi Aliran Air**."
+            f"🧭 **Elevasi GEE:** {np.nanmin(z_g):.1f} mdpl s/d {np.nanmax(z_g):.1f} mdpl | "
+            f"**Garis Cyan:** Alur Sungai Utama ({bws['L_m']:.0f} m) | "
+            f"**Garis & Titik Hijau:** Lintasan Air Hujan dari Bukit ke Sungai | "
+            f"**Titik Biru/Oranye/Merah:** {bws['jml_total_skrining']} Unit Rumah dalam Jangkauan 150 m."
         )
     except Exception as err_3d:
         st.warning(f"Render medan 3D sedang memuat ulang: {err_3d}")
