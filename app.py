@@ -416,6 +416,11 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
                     intensitas_jam = round(tp_3h * 0.65, 2)
                     if "lebat" in desc_cuaca.lower() or "petir" in desc_cuaca.lower():
                         intensitas_jam = max(intensitas_jam, 22.0)
+                    elif "sedang" in desc_cuaca.lower():
+                        intensitas_jam = max(intensitas_jam, 8.0)
+                    elif "ringan" in desc_cuaca.lower() or "hujan" in desc_cuaca.lower():
+                        intensitas_jam = max(intensitas_jam, 2.5)
+
                     slots.append({
                         "waktu_dt": dt_obj,
                         "waktu_label": dt_obj.strftime("%d %b %H:%M"),
@@ -454,11 +459,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v10_orbit_fix_full_river"):
-    """
-    Mengambil DEM Copernicus GLO-30 asli via sampleRectangle (matriks elevasi float32 murni)
-    dengan pengaman skala dinamis dan citra satelit Esri WorldImagery resolusi tinggi.
-    """
+def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v11_bmkg_3days_table"):
     coords = list(coords_tuple)
     lons = [c[0] for c in coords]
     lats = [c[1] for c in coords]
@@ -521,13 +522,6 @@ def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v10_orbit_fix_full
 
 
 def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords, eksagerasi=1.1, ada_luapan=False):
-    """
-    Merender model topografi 3D lengkap dengan:
-    1. Alur sungai utama (cyan terang) dari hulu ke hilir menempel di lembah
-    2. Jejak alur aliran air hujan hijau utuh (75 langkah) dari puncak/lereng bukit hingga bermuara ke sungai
-    3. Seluruh titik rumah dalam jangkauan koridor 150 m (Biru=Aman, Oranye=Waspada, Merah=Terdampak)
-    4. Dukungan penuh orbital rotation bebas selama simulasi aliran air berjalan (uirevision + dragmode='orbit')
-    """
     ny, nx = z_grid.shape
     z_min = float(np.nanmin(z_grid))
     z_max = float(np.nanmax(z_grid))
@@ -541,7 +535,6 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
     z_vis = z_norm * (0.30 * eksagerasi)
     offset_garis = 0.006
 
-    # 1. Tekstur Permukaan Satelit
     pil_quant = Image.fromarray(rgb_arr).quantize(colors=256, method=Image.Quantize.MEDIANCUT)
     idx_color = np.array(pil_quant, dtype=float)
     pal = np.array(pil_quant.getpalette()[:256 * 3]).reshape(-1, 3)
@@ -562,7 +555,6 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         customdata=z_grid
     )
 
-    # 2. Alur Sungai Utama (122 Titik Manual) menempel di atas kontur DEM
     r_lons = np.array([c[0] for c in active_coords], dtype=float)
     r_lats = np.array([c[1] for c in active_coords], dtype=float)
     riv_x, riv_y, riv_z, riv_elev_txt = [], [], [], []
@@ -590,7 +582,6 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         name="Garis Alur Sungai Utama"
     )
 
-    # Titik Hulu Sungai & Titik Kontrol (Hilir)
     hulu_trace = go.Scatter3d(
         x=[riv_x[0]],
         y=[riv_y[0]],
@@ -615,7 +606,6 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         name="Titik Kontrol"
     )
 
-    # 3. Simulasi Alur Limpasan Air Hujan Hijau Utuh dari Lereng Bukit Sampai ke Sungai
     z_hydro = gaussian_filter(z_grid, sigma=1.6)
     river_mask = np.zeros((ny, nx), dtype=bool)
     for ix_r, iy_r in zip(riv_ix_list, riv_iy_list):
@@ -685,7 +675,6 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
     traces = [surface_trace, stream_full_trace, particle_trace, river_line_trace, hulu_trace, ctrl_trace]
     particle_trace_idx = 2
 
-    # 4. Seluruh Titik Rumah dalam Jangkauan Koridor 150 m (Aman, Waspada, & Terdampak)
     if df_bldg is not None and not df_bldg.empty:
         bx_list, by_list, bz_list, b_colors, b_sizes, b_texts = [], [], [], [], [], []
         for _, rb in df_bldg.iterrows():
@@ -816,7 +805,7 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
     return fig
 
 def buat_grafik_penampang_melintang(bentuk, b_w, h_b, h_air_sekarang, h_air_maks):
-    fig, ax = plt.subplots(figsize=(5.5, 4.0))
+    fig, ax = plt.subplots(figsize=(5.5, 4.6))
     fig.patch.set_facecolor("#ffffff")
     ax.set_facecolor("#ffffff")
 
@@ -1130,7 +1119,7 @@ if not forecast_list:
             "suhu": "-",
             "rh": "-"
         }
-        for i in range(8)
+        for i in range(24)
     ]
 
 if mode_simulasi == "Simulasi WASPADA (Hujan 25 mm/jam)":
@@ -1152,12 +1141,12 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v10_orbit_fix_full_river_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v11_bmkg_3days_table_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
 if gee_aktif:
-    with st.spinner("Memuat model topografi 3D resolusi tinggi, alur sungai utama & titik rumah koridor 150m..."):
+    with st.spinner("Memuat model topografi 3D resolusi tinggi, prakiraan BMKG 3 hari & titik rumah koridor 150m..."):
         bws = analisis_lengkap_bws(
             bentuk_penampang, b_width, h_bank, n_manning,
             b_desain, h_tanggul, n_desain,
@@ -1172,13 +1161,20 @@ q_puncak_simulasi = 0.0
 q_rata_rata_simulasi = 0.0
 tinggi_air_dalam_saluran = 0.0
 jml_rumah_terdampak = 0
+bmkg_rows_3hari = []
 
 if bws is not None:
     tc_menit = max(bws["tc_min"], 10.0)
     tp_menit = 0.6 * tc_menit
     debit_list = []
 
-    for sl in forecast_list:
+    # Batasi hingga 3 hari ke depan (72 jam / 24 slot 3-jaman)
+    batas_3_hari = status["now_dt"] + timedelta(days=3)
+    slots_3hari = [sl for sl in forecast_list if sl["waktu_dt"] <= batas_3_hari]
+    if not slots_3hari:
+        slots_3hari = forecast_list[:24]
+
+    for sl in slots_3hari:
         i_jam = sl["intensitas_mm_jam"]
         q_limp = 0.00278 * bws["c_runoff"] * i_jam * bws["area_ha"]
         debit_list.append(q_limp)
@@ -1191,6 +1187,20 @@ if bws is not None:
                 slot_meluap_pertama = {"dt_mulai": dt_mulai, "tp_menit": tp_menit}
             if h_luap_m > puncak_muka_air_m:
                 puncak_muka_air_m = h_luap_m
+            status_slot = f"🚨 MELUAP (+{h_luap_m:.2f}m)"
+        elif q_limp >= bws["Q_kap"] * 0.75:
+            status_slot = "⚠️ SIAGA"
+        else:
+            status_slot = "✅ AMAN"
+
+        bmkg_rows_3hari.append({
+            "Waktu (WITA)": sl["waktu_label"],
+            "Cuaca BMKG": sl["cuaca"],
+            "Hujan (mm/jam)": round(i_jam, 1),
+            "Debit (m³/s)": round(q_limp, 2),
+            "Suhu / RH": f"{sl['suhu']}°C / {sl['rh']}%",
+            "Status": status_slot
+        })
 
     q_puncak_simulasi = max(debit_list) if debit_list else 0.0
     q_rata_rata_simulasi = float(np.mean(debit_list)) if debit_list else 0.0
@@ -1220,7 +1230,7 @@ if bws is not None:
         bws["df_bldg"]["_warna"] = kode_warna_list
 
 # ==============================================================================
-# 6. TAMPILAN UTAMA GAYA CIVIL-COPILOT (HEADER -> PENAMPANG + METRIK -> MEDAN 3D)
+# 6. TAMPILAN UTAMA (HEADER -> PENAMPANG + METRIK + TABEL BMKG 3 HARI -> MEDAN 3D)
 # ==============================================================================
 st.markdown(f"""
 <div style="text-align: center; padding: 6px 0 14px 0;">
@@ -1252,51 +1262,62 @@ if gee_aktif and bws is not None:
         status_badge_text = f"MELUAP (+{puncak_muka_air_m:.2f} m)" if puncak_muka_air_m > 0 else "AMAN TERTAMPUNG"
 
         st.markdown(f"""
-        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 18px; color: #0f172a; margin-bottom: 10px;">
+        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 16px; color: #0f172a; margin-bottom: 8px;">
             <div style="font-size: 11px; font-weight: 700; color: #64748b; letter-spacing: 0.6px;">
                 DEBIT PUNCAK TERCATAT (SIMULASI BMKG + GEE)
             </div>
-            <div style="font-size: 32px; font-weight: 800; color: #0284c7; line-height: 1.15; margin: 2px 0 10px 0;">
+            <div style="font-size: 28px; font-weight: 800; color: #0284c7; line-height: 1.15; margin: 2px 0 6px 0;">
                 {q_puncak_simulasi:.2f} m³/dtk
             </div>
             <div style="font-size: 11px; font-weight: 700; color: #64748b; letter-spacing: 0.6px;">
                 DEBIT RATA-RATA BERGERAK (72 JAM)
             </div>
-            <div style="font-size: 26px; font-weight: 800; color: #0d9488; line-height: 1.15;">
+            <div style="font-size: 22px; font-weight: 800; color: #0d9488; line-height: 1.15;">
                 {q_rata_rata_simulasi:.2f} m³/dtk
             </div>
         </div>
 
-        <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 16px; color: #0f172a; font-size: 13px;">
-            <div style="display:flex; justify-content:space-between; padding: 5px 0; border-bottom: 1px solid #f1f5f9;">
+        <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 8px 14px; color: #0f172a; font-size: 12.5px; margin-bottom: 8px;">
+            <div style="display:flex; justify-content:space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
                 <span style="color:#64748b; font-weight:600;">WAKTU KONSENTRASI (Tc)</span>
                 <span style="font-weight:700;">{waktu_tc_str} ({bws['tc_min']:.1f} mnt)</span>
             </div>
-            <div style="display:flex; justify-content:space-between; padding: 5px 0; border-bottom: 1px solid #f1f5f9;">
+            <div style="display:flex; justify-content:space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
                 <span style="color:#64748b; font-weight:600;">KAPASITAS PALUNG (Q_kap)</span>
                 <span style="font-weight:700;">{bws['Q_kap']:.2f} m³/dtk</span>
             </div>
-            <div style="display:flex; justify-content:space-between; padding: 5px 0; border-bottom: 1px solid #f1f5f9;">
+            <div style="display:flex; justify-content:space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
                 <span style="color:#64748b; font-weight:600;">TINGGI MUKA AIR (TIRANTE)</span>
                 <span style="font-weight:700; color:{status_badge_color};">{tinggi_air_dalam_saluran:.2f} m ({status_badge_text})</span>
             </div>
-            <div style="display:flex; justify-content:space-between; padding: 5px 0; border-bottom: 1px solid #f1f5f9;">
+            <div style="display:flex; justify-content:space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
                 <span style="color:#64748b; font-weight:600;">TINGGI TEBING MAKSIMUM</span>
                 <span style="font-weight:700;">{h_bank:.2f} m</span>
             </div>
-            <div style="display:flex; justify-content:space-between; padding: 5px 0;">
+            <div style="display:flex; justify-content:space-between; padding: 4px 0;">
                 <span style="color:#64748b; font-weight:600;">RUMAH TERDAMPAK (150M)</span>
                 <span style="font-weight:800; color:{status_badge_color};">{jml_rumah_terdampak} / {bws['jml_total_skrining']} Unit</span>
             </div>
         </div>
         """, unsafe_allow_html=True)
 
+        # TABEL PREDIKSI BMKG 3 HARI KE DEPAN DI BAWAH KOTAK WAKTU KONSENTRASI
+        st.markdown(
+            f"<div style='font-size:12px; font-weight:700; color:#94a3b8; margin: 4px 0 4px 0;'>"
+            f"🌦️ PRAKIRAAN CUACA & DEBIT BMKG 3 HARI KE DEPAN (ADM4: {KODE_DESA_BMKG})</div>",
+            unsafe_allow_html=True
+        )
+        if status["nowcast_aktif"]:
+            st.error(f"🚨 **PERINGATAN DINI NOWCAST BMKG:** {status['pesan_nowcast']}")
+        df_bmkg_3d = pd.DataFrame(bmkg_rows_3hari)
+        st.dataframe(df_bmkg_3d, width="stretch", height=225, hide_index=True)
+
     # BARIS BAWAH: MODEL TOPOGRAFI 3D + ALUR SUNGAI UTAMA + JEJAK LIMPASAN HUJAN + TITIK RUMAH 150M
     try:
         lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
             tuple(tuple(c) for c in active_coords),
             grid_n=220,
-            cache_ver="v10_orbit_fix_full_river"
+            cache_ver="v11_bmkg_3days_table"
         )
         fig_3d = buat_figure_3d_civil_copilot(
             lon_g, lat_g, z_g, rgb_g,
