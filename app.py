@@ -458,7 +458,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v12_bmkg_3d_rain_coupled"):
+def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v13_loop_and_bmkg_timeline"):
     coords = list(coords_tuple)
     lons = [c[0] for c in coords]
     lats = [c[1] for c in coords]
@@ -522,14 +522,14 @@ def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v12_bmkg_3d_rain_c
 
 def buat_figure_3d_civil_copilot(
     lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords,
-    eksagerasi=1.1, intensitas_hujan_bmkg=0.0, debit_bmkg=0.0, h_luapan_m=0.0
+    eksagerasi=1.1, bmkg_rows_3hari=None, q_kap=1.74,
+    intensitas_default=0.0, debit_default=0.0, h_luap_default=0.0
 ):
     """
-    Merender model topografi 3D yang tersinkronisasi langsung dengan intensitas hujan & debit BMKG:
-    - Jika intensitas_hujan_bmkg > 0: memunculkan hujan vertikal jatuh dari langit ke permukaan bukit
-      dengan kerapatan dan kecepatan proporsional terhadap intensitas hujan (mm/jam) dan debit BMKG (m³/dtk),
-      lalu mengalir menjadi limpasan permukaan menuju alur sungai utama.
-    - Jika intensitas_hujan_bmkg == 0: cuaca cerah tanpa tetesan hujan jatuh, menampilkan aliran dasar tenang.
+    Menyediakan 2 mode simulasi terintegrasi dalam satu kanvas 3D (bebas diputar / orbital rotation):
+    1. '▶ Mulai Simulasi (Loop Tanpa Henti)' -> Aliran hujan & limpasan terus bersirkulasi tanpa henti.
+    2. '🌦️ Simulasi Prediksi BMKG (72 Jam)' -> Berjalan kronologis mengikuti seluruh slot 3-jaman
+       prediksi BMKG (3 hari ke depan), mengubah hujan, debit & warna sungai otomatis tiap jam prediksi.
     """
     ny, nx = z_grid.shape
     z_min = float(np.nanmin(z_grid))
@@ -566,7 +566,7 @@ def buat_figure_3d_civil_copilot(
         customdata=z_grid
     )
 
-    # 2. Alur Sungai Utama (122 Titik Manual) - ketebalan menyesuaikan debit BMKG
+    # 2. Alur Sungai Utama (122 Titik Manual)
     r_lons = np.array([c[0] for c in active_coords], dtype=float)
     r_lats = np.array([c[1] for c in active_coords], dtype=float)
     riv_x, riv_y, riv_z, riv_elev_txt = [], [], [], []
@@ -580,24 +580,21 @@ def buat_figure_3d_civil_copilot(
         riv_x.append(x_mesh[iy, ix])
         riv_y.append(y_mesh[iy, ix])
         riv_z.append(z_vis[iy, ix] + offset_garis * 1.4)
-        riv_elev_txt.append(
-            f"Alur Sungai Utama ({r_lat:.5f}, {r_lon:.5f})<br>"
-            f"Elevasi: {z_grid[iy, ix]:.1f} mdpl | Debit BMKG: {debit_bmkg:.2f} m³/dtk"
-        )
+        riv_elev_txt.append(f"Alur Sungai Utama ({r_lat:.5f}, {r_lon:.5f}) | Elev: {z_grid[iy, ix]:.1f} mdpl")
 
-    lebar_garis_sungai = min(11.0, 5.0 + (debit_bmkg * 0.6))
-    warna_sungai = "#ff2a55" if h_luapan_m > 0 else "#00f5ff"
+    lebar_awal = min(11.0, 5.2 + (debit_default * 0.55))
+    warna_awal = "#ff2a55" if h_luap_default > 0 else "#00f5ff"
 
     river_line_trace = go.Scatter3d(
         x=riv_x,
         y=riv_y,
         z=riv_z,
         mode="lines",
-        line=dict(color=warna_sungai, width=lebar_garis_sungai),
+        line=dict(color=warna_awal, width=lebar_awal),
         opacity=0.98,
         text=riv_elev_txt,
         hovertemplate="%{text}<extra></extra>",
-        name=f"Alur Sungai ({debit_bmkg:.2f} m³/dtk)"
+        name="Garis Alur Sungai Utama"
     )
 
     hulu_trace = go.Scatter3d(
@@ -624,7 +621,7 @@ def buat_figure_3d_civil_copilot(
         name="Titik Kontrol"
     )
 
-    # 3. Simulasi Alur Limpasan Permukaan & Hujan Jatuh dari Langit sesuai BMKG
+    # 3. Mesin Partikel Sirkulasi Kontinu (Tidak Pernah Habis/Berhenti Saat Looping)
     z_hydro = gaussian_filter(z_grid, sigma=1.6)
     river_mask = np.zeros((ny, nx), dtype=bool)
     for ix_r, iy_r in zip(riv_ix_list, riv_iy_list):
@@ -637,39 +634,41 @@ def buat_figure_3d_civil_copilot(
     vx /= norm
     vy /= norm
 
-    ada_hujan_bmkg = intensitas_hujan_bmkg > 0.1
-    faktor_intensitas = min(1.0, max(0.0, intensitas_hujan_bmkg / 45.0))
-
     rng = np.random.default_rng(101)
-    n_particles = int(180 + faktor_intensitas * 480) if ada_hujan_bmkg else 140
-    n_steps = 75
-    px = rng.uniform(5, nx - 6, size=n_particles)
-    py = rng.uniform(5, ny - 6, size=n_particles)
+    n_particles = 480
+    n_cycle = 48  # Siklus ulang mulus agar loop tanpa jeda
 
-    trajs_x, trajs_y, trajs_z = [], [], []
-    reached_river = np.zeros(n_particles, dtype=bool)
-    kecepatan_aliran = (1.15 + faktor_intensitas * 0.65) if ada_hujan_bmkg else 0.95
+    px_init = rng.uniform(6, nx - 7, size=n_particles)
+    py_init = rng.uniform(6, ny - 7, size=n_particles)
+    # Fase umur tiap partikel diacak 0..n_cycle-1 agar aliran selalu tampak hidup & menyambung terus
+    phase_offset = rng.integers(0, n_cycle, size=n_particles)
 
-    for _ in range(n_steps):
+    # Pre-komputasi lintasan tiap partikel untuk n_cycle langkah
+    path_x = np.zeros((n_cycle, n_particles))
+    path_y = np.zeros((n_cycle, n_particles))
+    path_z = np.zeros((n_cycle, n_particles))
+
+    px = px_init.copy()
+    py = py_init.copy()
+    for step_k in range(n_cycle):
         ix = np.clip(np.round(px).astype(int), 0, nx - 1)
         iy = np.clip(np.round(py).astype(int), 0, ny - 1)
-        trajs_x.append(x_mesh[iy, ix])
-        trajs_y.append(y_mesh[iy, ix])
-        trajs_z.append(z_vis[iy, ix] + offset_garis)
+        path_x[step_k] = x_mesh[iy, ix]
+        path_y[step_k] = y_mesh[iy, ix]
+        path_z[step_k] = z_vis[iy, ix] + offset_garis
 
-        hit_now = river_mask[iy, ix]
-        reached_river = reached_river | hit_now
-        step_speed = np.where(reached_river, 0.0, kecepatan_aliran)
+        hit = river_mask[iy, ix]
+        spd = np.where(hit, 0.35, 1.35)
+        px = np.clip(px + vx[iy, ix] * spd, 2, nx - 3)
+        py = np.clip(py + vy[iy, ix] * spd, 2, ny - 3)
 
-        px = np.clip(px + vx[iy, ix] * step_speed, 2, nx - 3)
-        py = np.clip(py + vy[iy, ix] * step_speed, 2, ny - 3)
-
+    # Garis jejak statis alur limpasan
     full_flow_x, full_flow_y, full_flow_z = [], [], []
-    for p_i in range(n_particles):
-        for s_i in range(0, n_steps, 2):
-            full_flow_x.append(trajs_x[s_i][p_i])
-            full_flow_y.append(trajs_y[s_i][p_i])
-            full_flow_z.append(trajs_z[s_i][p_i])
+    for p_i in range(0, n_particles, 2):
+        for s_i in range(0, n_cycle, 2):
+            full_flow_x.append(path_x[s_i, p_i])
+            full_flow_y.append(path_y[s_i, p_i])
+            full_flow_z.append(path_z[s_i, p_i])
         full_flow_x.append(None)
         full_flow_y.append(None)
         full_flow_z.append(None)
@@ -679,74 +678,72 @@ def buat_figure_3d_civil_copilot(
         y=full_flow_y,
         z=full_flow_z,
         mode="lines",
-        line=dict(color="#16a34a", width=(2.3 if ada_hujan_bmkg else 1.4)),
-        opacity=(0.75 if ada_hujan_bmkg else 0.35),
+        line=dict(color="#16a34a", width=1.8),
+        opacity=0.58,
         hoverinfo="skip",
         name="Jalur Limpasan ke Sungai"
     )
 
+    def get_particle_positions(t_idx):
+        age = (t_idx + phase_offset) % n_cycle
+        p_idx = np.arange(n_particles)
+        return path_x[age, p_idx], path_y[age, p_idx], path_z[age, p_idx]
+
+    p0_x, p0_y, p0_z = get_particle_positions(0)
     particle_trace = go.Scatter3d(
-        x=trajs_x[0],
-        y=trajs_y[0],
-        z=trajs_z[0],
+        x=p0_x,
+        y=p0_y,
+        z=p0_z,
         mode="markers",
-        marker=dict(size=(2.8 if ada_hujan_bmkg else 2.0), color="#39ff14", opacity=0.98),
+        marker=dict(size=2.7, color="#39ff14", opacity=0.98),
         hoverinfo="skip",
-        name="Aliran Permukaan"
+        name="Aliran Air Permukaan"
     )
 
-    # 3B. Tetesan Hujan Jatuh dari Langit (Hanya Muncul Jika Prediksi BMKG Hujan > 0 mm/jam)
-    n_raindrops = int(80 + faktor_intensitas * 420) if ada_hujan_bmkg else 1
-    if ada_hujan_bmkg:
-        rx_0 = rng.uniform(-0.96, 0.96, size=n_raindrops)
-        ry_0 = rng.uniform(-0.96, 0.96, size=n_raindrops)
-        rz_phase = rng.uniform(0.0, 1.0, size=n_raindrops)
-    else:
-        rx_0 = np.array([None])
-        ry_0 = np.array([None])
-        rz_phase = np.array([0.0])
+    # 3B. Tetesan Hujan Jatuh dari Langit
+    max_raindrops = 360
+    rx_0 = rng.uniform(-0.95, 0.95, size=max_raindrops)
+    ry_0 = rng.uniform(-0.95, 0.95, size=max_raindrops)
+    rz_phase = rng.uniform(0.0, 1.0, size=max_raindrops)
+    ix_r_all = np.clip(((rx_0 + 1.0) * 0.5 * (nx - 1)).astype(int), 0, nx - 1)
+    iy_r_all = np.clip(((ry_0 + 1.0) * 0.5 * (ny - 1)).astype(int), 0, ny - 1)
+    z_tanah_all = z_vis[iy_r_all, ix_r_all] + offset_garis
 
-    rain_trajs_x, rain_trajs_y, rain_trajs_z = [], [], []
-    for s_i in range(n_steps):
-        if ada_hujan_bmkg:
-            # Siklus jatuh dari ketinggian langit menuju permukaan tanah
-            prog = (rz_phase + (s_i * (0.045 + 0.035 * faktor_intensitas))) % 1.0
-            ix_r = np.clip(((rx_0 + 1.0) * 0.5 * (nx - 1)).astype(int), 0, nx - 1)
-            iy_r = np.clip(((ry_0 + 1.0) * 0.5 * (ny - 1)).astype(int), 0, ny - 1)
-            z_tanah = z_vis[iy_r, ix_r] + offset_garis
-            rz_step = z_top_langit - prog * (z_top_langit - z_tanah)
+    def get_rain_streaks(t_idx, intensitas_mm):
+        if intensitas_mm <= 0.1:
+            return [None], [None], [None]
+        faktor = min(1.0, max(0.08, intensitas_mm / 40.0))
+        n_aktif = int(70 + faktor * (max_raindrops - 70))
+        prog = (rz_phase[:n_aktif] + (t_idx * (0.07 + 0.04 * faktor))) % 1.0
+        z_t = z_tanah_all[:n_aktif]
+        rz_step = z_top_langit - prog * (z_top_langit - z_t)
+        dz_s = 0.024 + 0.018 * faktor
 
-            # Buat garis miring tipis seperti rintik hujan turun
-            streak_x, streak_y, streak_z = [], [], []
-            dz_streak = 0.022 + 0.018 * faktor_intensitas
-            for k in range(n_raindrops):
-                streak_x.extend([rx_0[k], rx_0[k] + 0.004, None])
-                streak_y.extend([ry_0[k], ry_0[k], None])
-                streak_z.extend([rz_step[k], max(z_tanah[k], rz_step[k] - dz_streak), None])
-            rain_trajs_x.append(streak_x)
-            rain_trajs_y.append(streak_y)
-            rain_trajs_z.append(streak_z)
-        else:
-            rain_trajs_x.append([None])
-            rain_trajs_y.append([None])
-            rain_trajs_z.append([None])
+        sx, sy, sz = [], [], []
+        for k in range(n_aktif):
+            sx.extend([rx_0[k], rx_0[k] + 0.004, None])
+            sy.extend([ry_0[k], ry_0[k], None])
+            sz.extend([rz_step[k], max(z_t[k], rz_step[k] - dz_s), None])
+        return sx, sy, sz
 
+    r0_x, r0_y, r0_z = get_rain_streaks(0, intensitas_default)
     rain_fall_trace = go.Scatter3d(
-        x=rain_trajs_x[0],
-        y=rain_trajs_y[0],
-        z=rain_trajs_z[0],
+        x=r0_x,
+        y=r0_y,
+        z=r0_z,
         mode="lines",
-        line=dict(color="#38bdf8", width=(2.2 if faktor_intensitas > 0.5 else 1.5)),
-        opacity=(0.78 if ada_hujan_bmkg else 0.0),
+        line=dict(color="#38bdf8", width=2.0),
+        opacity=0.82,
         hoverinfo="skip",
-        name=f"Hujan Turun ({intensitas_hujan_bmkg:.1f} mm/jam)" if ada_hujan_bmkg else "Cuaca Cerah (0 mm/jam)"
+        name="Hujan Turun (Prediksi BMKG)"
     )
 
     traces = [surface_trace, stream_full_trace, particle_trace, rain_fall_trace, river_line_trace, hulu_trace, ctrl_trace]
     particle_trace_idx = 2
     rain_trace_idx = 3
+    river_trace_idx = 4
 
-    # 4. Seluruh Titik Rumah dalam Jangkauan Koridor 150 m
+    # 4. Titik Rumah Koridor 150 m
     if df_bldg is not None and not df_bldg.empty:
         bx_list, by_list, bz_list, b_colors, b_sizes, b_texts = [], [], [], [], [], []
         for _, rb in df_bldg.iterrows():
@@ -795,27 +792,116 @@ def buat_figure_3d_civil_copilot(
             )
         )
 
-    frames = [
-        go.Frame(
-            data=[
-                go.Scatter3d(x=trajs_x[s_i], y=trajs_y[s_i], z=trajs_z[s_i]),
-                go.Scatter3d(x=rain_trajs_x[s_i], y=rain_trajs_y[s_i], z=rain_trajs_z[s_i])
-            ],
-            traces=[particle_trace_idx, rain_trace_idx],
-            name=f"f{s_i}"
+    # ==========================================================================
+    # BANGUN 2 SET FRAME:
+    # A. Frames Loop Kontinu ('loop_0' .. 'loop_47') -> Berjalan terus tanpa henti
+    # B. Frames Prediksi BMKG 72 Jam ('bmkg_0' .. 'bmkg_N') -> Mengikuti jadwal BMKG
+    # ==========================================================================
+    frames = []
+    loop_frame_names = []
+    for k in range(n_cycle):
+        fname = f"loop_{k}"
+        loop_frame_names.append(fname)
+        px_k, py_k, pz_k = get_particle_positions(k)
+        rx_k, ry_k, rz_k = get_rain_streaks(k, intensitas_default)
+        frames.append(
+            go.Frame(
+                name=fname,
+                data=[
+                    go.Scatter3d(x=px_k, y=py_k, z=pz_k),
+                    go.Scatter3d(x=rx_k, y=ry_k, z=rz_k),
+                    go.Scatter3d(line=dict(color=warna_awal, width=lebar_awal))
+                ],
+                traces=[particle_trace_idx, rain_trace_idx, river_trace_idx],
+                layout=dict(
+                    annotations=[
+                        dict(
+                            text=f"🔄 SIMULASI ALIRAN KONTINU | Hujan: {intensitas_default:.1f} mm/jam | Debit: {debit_default:.2f} m³/dtk",
+                            x=0.5, y=0.98, xref="paper", yref="paper",
+                            showarrow=False, font=dict(size=12, color="#0f172a"),
+                            bgcolor="rgba(255,255,255,0.92)", bordercolor="#16a34a", borderwidth=1, borderpad=5
+                        )
+                    ]
+                )
+            )
         )
-        for s_i in range(n_steps)
+
+    bmkg_frame_names = []
+    slider_steps = []
+    slots_jadwal = bmkg_rows_3hari if bmkg_rows_3hari else [
+        {"Waktu (WITA)": "Saat Ini", "Cuaca BMKG": "Normal", "Hujan (mm/jam)": intensitas_default, "Debit (m³/s)": debit_default}
     ]
+    # Setiap slot BMKG diputar 2 sub-langkah agar rintik hujan & aliran air terlihat bergerak halus
+    step_counter = 0
+    for idx_s, row_s in enumerate(slots_jadwal):
+        i_slot = float(row_s.get("Hujan (mm/jam)", 0.0))
+        q_slot = float(row_s.get("Debit (m³/s)", 0.0))
+        w_label = row_s.get("Waktu (WITA)", f"Jam +{idx_s * 3}")
+        c_label = row_s.get("Cuaca BMKG", "-")
+        meluap_slot = q_slot > q_kap
+        w_sungai_slot = "#ff2a55" if meluap_slot else ("#f59e0b" if i_slot > 0.1 else "#00f5ff")
+        l_sungai_slot = min(11.5, 5.2 + (q_slot * 0.6))
+
+        for sub in range(2):
+            fname = f"bmkg_{idx_s}_{sub}"
+            bmkg_frame_names.append(fname)
+            px_b, py_b, pz_b = get_particle_positions(step_counter)
+            rx_b, ry_b, rz_b = get_rain_streaks(step_counter, i_slot)
+            status_txt = "🚨 MELUAP" if meluap_slot else ("🌧️ HUJAN TURUN" if i_slot > 0.1 else "☀️ CERAH/BERAWAN")
+
+            frames.append(
+                go.Frame(
+                    name=fname,
+                    data=[
+                        go.Scatter3d(x=px_b, y=py_b, z=pz_b),
+                        go.Scatter3d(x=rx_b, y=ry_b, z=rz_b),
+                        go.Scatter3d(line=dict(color=w_sungai_slot, width=l_sungai_slot))
+                    ],
+                    traces=[particle_trace_idx, rain_trace_idx, river_trace_idx],
+                    layout=dict(
+                        annotations=[
+                            dict(
+                                text=f"🌦️ PREDIKSI BMKG [{w_label}] &bull; {c_label} ({i_slot:.1f} mm/jam) &bull; Debit: {q_slot:.2f} m³/dtk ({status_txt})",
+                                x=0.5, y=0.98, xref="paper", yref="paper",
+                                showarrow=False, font=dict(size=12, color="#0f172a"),
+                                bgcolor="rgba(255,255,255,0.94)",
+                                bordercolor=("#dc2626" if meluap_slot else "#0284c7"),
+                                borderwidth=1.5, borderpad=5
+                            )
+                        ]
+                    )
+                )
+            )
+            if sub == 0:
+                slider_steps.append(
+                    dict(
+                        label=w_label,
+                        method="animate",
+                        args=[
+                            [fname],
+                            dict(mode="immediate", frame=dict(duration=250, redraw=True), transition=dict(duration=0))
+                        ]
+                    )
+                )
+            step_counter += 1
 
     fig = go.Figure(data=traces, frames=frames)
     fig.update_layout(
-        height=680,
-        margin=dict(l=0, r=0, t=0, b=0),
+        height=720,
+        margin=dict(l=0, r=0, t=0, b=35),
         paper_bgcolor="#ffffff",
         uirevision="pertahankan_kamera",
+        annotations=[
+            dict(
+                text=f"Siap Simulasi | Hujan Puncak 72 Jam: {intensitas_default:.1f} mm/jam | Debit: {debit_default:.2f} m³/dtk",
+                x=0.5, y=0.98, xref="paper", yref="paper",
+                showarrow=False, font=dict(size=12, color="#0f172a"),
+                bgcolor="rgba(255,255,255,0.90)", bordercolor="#cbd5e1", borderwidth=1, borderpad=5
+            )
+        ],
         legend=dict(
             x=0.99,
-            y=0.98,
+            y=0.92,
             xanchor="right",
             yanchor="top",
             bgcolor="rgba(255, 255, 255, 0.88)",
@@ -839,30 +925,46 @@ def buat_figure_3d_civil_copilot(
         updatemenus=[
             dict(
                 type="buttons",
-                showactive=False,
-                x=0.02,
-                y=0.96,
+                direction="down",
+                showactive=True,
+                x=0.015,
+                y=0.95,
                 xanchor="left",
                 yanchor="top",
-                bgcolor="rgba(255, 255, 255, 0.92)",
-                bordercolor="#16a34a",
+                bgcolor="rgba(255, 255, 255, 0.95)",
+                bordercolor="#0284c7",
                 font=dict(color="#0f172a", size=11),
                 buttons=[
                     dict(
-                        label="▶ Simulasi Hujan & Aliran",
+                        label="▶ Mulai Simulasi (Loop Tanpa Henti)",
                         method="animate",
                         args=[
-                            None,
+                            loop_frame_names,
                             dict(
-                                frame=dict(duration=220, redraw=True),
+                                frame=dict(duration=180, redraw=True),
                                 transition=dict(duration=0),
-                                fromcurrent=True,
-                                mode="immediate"
+                                fromcurrent=False,
+                                mode="immediate",
+                                loop=True
                             )
                         ]
                     ),
                     dict(
-                        label="⏸ Jeda",
+                        label="🌦️ Simulasi Prediksi BMKG (72 Jam)",
+                        method="animate",
+                        args=[
+                            bmkg_frame_names,
+                            dict(
+                                frame=dict(duration=450, redraw=True),
+                                transition=dict(duration=0),
+                                fromcurrent=False,
+                                mode="immediate",
+                                loop=True
+                            )
+                        ]
+                    ),
+                    dict(
+                        label="⏸ Jeda Simulasi",
                         method="animate",
                         args=[
                             [None],
@@ -874,6 +976,27 @@ def buat_figure_3d_civil_copilot(
                         ]
                     )
                 ]
+            )
+        ],
+        sliders=[
+            dict(
+                active=0,
+                yanchor="bottom",
+                xanchor="left",
+                currentvalue=dict(
+                    font=dict(size=11, color="#0f172a"),
+                    prefix="Jadwal Prediksi BMKG: ",
+                    visible=True,
+                    xanchor="right"
+                ),
+                pad=dict(b=4, t=4),
+                len=0.94,
+                x=0.03,
+                y=0.01,
+                bgcolor="#f1f5f9",
+                bordercolor="#cbd5e1",
+                font=dict(size=9, color="#334155"),
+                steps=slider_steps
             )
         ]
     )
@@ -1216,7 +1339,7 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v12_bmkg_3d_rain_coupled_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v13_loop_and_bmkg_timeline_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
@@ -1391,54 +1514,29 @@ if gee_aktif and bws is not None:
         df_bmkg_3d = pd.DataFrame(bmkg_rows_3hari)
         st.dataframe(df_bmkg_3d, width="stretch", height=225, hide_index=True)
 
-    # KONTROL SINKRONISASI HUJAN 3D BERDASARKAN JADWAL PREDIKSI BMKG 3 HARI
-    st.divider()
-    opsi_slot_3d = [
-        f"Puncak Hujan 3 Hari ({intensitas_puncak_bmkg:.1f} mm/jam | Debit {q_puncak_simulasi:.2f} m³/dtk)"
-    ] + [
-        f"{r['Waktu (WITA)']} — {r['Cuaca BMKG']} ({r['Hujan (mm/jam)']} mm/jam | Debit {r['Debit (m³/s)']} m³/dtk)"
-        for r in bmkg_rows_3hari
-    ]
-    pilihan_slot_3d = st.selectbox(
-        "🌧️ Sinkronisasi Visualisasi Hujan di Peta 3D dengan Jadwal BMKG:",
-        opsi_slot_3d,
-        index=0
-    )
-
-    if pilihan_slot_3d.startswith("Puncak Hujan 3 Hari"):
-        i_3d_aktif = intensitas_puncak_bmkg
-        q_3d_aktif = q_puncak_simulasi
-        h_luap_3d_aktif = puncak_muka_air_m
-    else:
-        idx_terpilih = opsi_slot_3d.index(pilihan_slot_3d) - 1
-        row_terpilih = bmkg_rows_3hari[idx_terpilih]
-        i_3d_aktif = float(row_terpilih["Hujan (mm/jam)"])
-        q_3d_aktif = float(row_terpilih["Debit (m³/s)"])
-        q_luap_slot = max(0.0, q_3d_aktif - bws["Q_kap"])
-        h_luap_3d_aktif = hitung_tinggi_luapan_hidraulis(q_luap_slot, bws["S_slope"], bws["lebar_dataran_banjir_m"])
-
-    # BARIS BAWAH: MODEL TOPOGRAFI 3D + HUJAN TURUN SESUAI BMKG + ALUR SUNGAI + TITIK RUMAH 150M
+    # BARIS BAWAH: MODEL TOPOGRAFI 3D + TOMBOL LOOP TANPA HENTI + TOMBOL SIMULASI PREDIKSI BMKG 72 JAM
     try:
         lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
             tuple(tuple(c) for c in active_coords),
             grid_n=220,
-            cache_ver="v12_bmkg_3d_rain_coupled"
+            cache_ver="v13_loop_and_bmkg_timeline"
         )
         fig_3d = buat_figure_3d_civil_copilot(
             lon_g, lat_g, z_g, rgb_g,
             bws["df_bldg"],
             active_coords,
             eksagerasi=eksagerasi_z,
-            intensitas_hujan_bmkg=i_3d_aktif,
-            debit_bmkg=q_3d_aktif,
-            h_luapan_m=h_luap_3d_aktif
+            bmkg_rows_3hari=bmkg_rows_3hari,
+            q_kap=bws["Q_kap"],
+            intensitas_default=intensitas_puncak_bmkg,
+            debit_default=q_puncak_simulasi,
+            h_luap_default=puncak_muka_air_m
         )
         st.plotly_chart(fig_3d, width="stretch", config={"displayModeBar": True})
         st.caption(
-            f"🌧️ **Status Hujan Peta 3D Aktif:** Intensitas **{i_3d_aktif:.1f} mm/jam** &bull; Debit Limpasan **{q_3d_aktif:.2f} m³/dtk** | "
-            f"**Garis Biru Langit Vertikal:** Rintik hujan turun sesuai prediksi BMKG | "
-            f"**Garis & Titik Hijau:** Aliran limpasan menuju sungai | "
-            f"**Titik Biru/Oranye/Merah:** {bws['jml_total_skrining']} Unit Rumah dalam Jangkauan 150 m."
+            f"🎮 **Kontrol Peta 3D:** Klik **▶ Mulai Simulasi (Loop Tanpa Henti)** untuk aliran air bersirkulasi terus-menerus, "
+            f"atau klik **🌦️ Simulasi Prediksi BMKG (72 Jam)** untuk menjalankan simulasi cuaca & debit sesuai jadwal BMKG 3 hari ke depan. "
+            f"Kamera 3D tetap bebas diputar (*orbital rotation*) saat simulasi berjalan."
         )
     except Exception as err_3d:
         st.warning(f"Render medan 3D sedang memuat ulang: {err_3d}")
