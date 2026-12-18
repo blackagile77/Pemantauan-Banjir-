@@ -454,7 +454,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v9_full_river_houses_streamlines"):
+def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v10_orbit_fix_full_river"):
     """
     Mengambil DEM Copernicus GLO-30 asli via sampleRectangle (matriks elevasi float32 murni)
     dengan pengaman skala dinamis dan citra satelit Esri WorldImagery resolusi tinggi.
@@ -526,6 +526,7 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
     1. Alur sungai utama (cyan terang) dari hulu ke hilir menempel di lembah
     2. Jejak alur aliran air hujan hijau utuh (75 langkah) dari puncak/lereng bukit hingga bermuara ke sungai
     3. Seluruh titik rumah dalam jangkauan koridor 150 m (Biru=Aman, Oranye=Waspada, Merah=Terdampak)
+    4. Dukungan penuh orbital rotation bebas selama simulasi aliran air berjalan (uirevision + dragmode='orbit')
     """
     ny, nx = z_grid.shape
     z_min = float(np.nanmin(z_grid))
@@ -615,7 +616,6 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
     )
 
     # 3. Simulasi Alur Limpasan Air Hujan Hijau Utuh dari Lereng Bukit Sampai ke Sungai
-    # Buat gradien hidrologis yang ditarik ringan menuju palung sungai agar aliran jelas bermuara ke sungai
     z_hydro = gaussian_filter(z_grid, sigma=1.6)
     river_mask = np.zeros((ny, nx), dtype=bool)
     for ix_r, iy_r in zip(riv_ix_list, riv_iy_list):
@@ -644,7 +644,6 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         trajs_y.append(y_mesh[iy, ix])
         trajs_z.append(z_vis[iy, ix] + offset_garis)
 
-        # Jika partikel sudah menyentuh palung sungai utama, berhenti di sungai
         hit_now = river_mask[iy, ix]
         reached_river = reached_river | hit_now
         step_speed = np.where(reached_river, 0.0, 1.35)
@@ -652,7 +651,6 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         px = np.clip(px + vx[iy, ix] * step_speed, 2, nx - 3)
         py = np.clip(py + vy[iy, ix] * step_speed, 2, ny - 3)
 
-    # Gambar jejak alur penuh (dari titik jatuh hujan di bukit hingga masuk ke sungai)
     full_flow_x, full_flow_y, full_flow_z = [], [], []
     for p_i in range(n_particles):
         for s_i in range(0, n_steps, 2):
@@ -750,6 +748,7 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         height=680,
         margin=dict(l=0, r=0, t=0, b=0),
         paper_bgcolor="#ffffff",
+        uirevision="pertahankan_kamera",
         legend=dict(
             x=0.99,
             y=0.98,
@@ -765,6 +764,7 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
             yaxis=dict(visible=False),
             zaxis=dict(visible=False),
             bgcolor="#ffffff",
+            dragmode="orbit",
             camera=dict(
                 eye=dict(x=0.0, y=-1.35, z=1.65),
                 center=dict(x=0.0, y=0.0, z=0.0),
@@ -787,12 +787,27 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
                     dict(
                         label="▶ Simulasi Aliran Air",
                         method="animate",
-                        args=[None, dict(frame=dict(duration=110, redraw=True), fromcurrent=True, mode="immediate")]
+                        args=[
+                            None,
+                            dict(
+                                frame=dict(duration=220, redraw=True),
+                                transition=dict(duration=0),
+                                fromcurrent=True,
+                                mode="immediate"
+                            )
+                        ]
                     ),
                     dict(
                         label="⏸ Jeda",
                         method="animate",
-                        args=[[None], dict(frame=dict(duration=0, redraw=False), mode="immediate")]
+                        args=[
+                            [None],
+                            dict(
+                                frame=dict(duration=0, redraw=False),
+                                transition=dict(duration=0),
+                                mode="immediate"
+                            )
+                        ]
                     )
                 ]
             )
@@ -1137,7 +1152,7 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v9_full_river_houses_streamlines_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v10_orbit_fix_full_river_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
@@ -1281,7 +1296,7 @@ if gee_aktif and bws is not None:
         lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
             tuple(tuple(c) for c in active_coords),
             grid_n=220,
-            cache_ver="v9_full_river_houses_streamlines"
+            cache_ver="v10_orbit_fix_full_river"
         )
         fig_3d = buat_figure_3d_civil_copilot(
             lon_g, lat_g, z_g, rgb_g,
@@ -1295,7 +1310,7 @@ if gee_aktif and bws is not None:
             f"🧭 **Elevasi GEE:** {np.nanmin(z_g):.1f} mdpl s/d {np.nanmax(z_g):.1f} mdpl | "
             f"**Garis Cyan:** Alur Sungai Utama ({bws['L_m']:.0f} m) | "
             f"**Garis & Titik Hijau:** Lintasan Air Hujan dari Bukit ke Sungai | "
-            f"**Titik Biru/Oranye/Merah:** {bws['jml_total_skrining']} Unit Rumah dalam Jangkauan 150 m."
+            f"**Titik Biru/Oranye/Merah:** {bws['jml_total_skrining']} Unit Rumah dalam Jangkauan 150 m (Bebas diputar saat animasi berjalan)."
         )
     except Exception as err_3d:
         st.warning(f"Render medan 3D sedang memuat ulang: {err_3d}")
