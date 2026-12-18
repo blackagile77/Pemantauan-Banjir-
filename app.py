@@ -366,7 +366,7 @@ with st.sidebar:
             "Simulasi AWAS (Hujan Ekstrem 55 mm/jam)"
         ]
     )
-    eksagerasi_z = st.slider("Eksagerasi Tinggi Medan 3D (Z-Scale):", min_value=1.0, max_value=3.5, value=1.2, step=0.1)
+    eksagerasi_z = st.slider("Eksagerasi Tinggi Medan 3D (Z-Scale):", min_value=1.0, max_value=3.5, value=1.4, step=0.1)
 
 # ==============================================================================
 # 4. FUNGSI PENARIKAN DATA REAL-TIME BMKG & DATA GRID 3D GEE + ESRI
@@ -450,16 +450,15 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=140):
+def ambil_model_medan_3d(coords_tuple, grid_n=140, cache_ver="v4_relief"):
     """
     Mengambil blok topografi penuh (punggung bukit hulu hingga dataran hilir)
-    dengan skala elevasi proporsional terhadap jarak nyata (meter).
+    dengan detail mikro-relief dan tekstur satelit Esri WorldImagery.
     """
     coords = list(coords_tuple)
     lons = [c[0] for c in coords]
     lats = [c[1] for c in coords]
-    # Perluas cakupan agar punggung bukit di utara dan dataran di selatan terlihat utuh
-    pad_lon, pad_lat = 0.0085, 0.0085
+    pad_lon, pad_lat = 0.0110, 0.0110
     min_lon, max_lon = min(lons) - pad_lon, max(lons) + pad_lon
     min_lat, max_lat = min(lats) - pad_lat, max(lats) + pad_lat
 
@@ -478,9 +477,8 @@ def ambil_model_medan_3d(coords_tuple, grid_n=140):
     else:
         z_grid = np.array(z_raw, dtype=float)
 
-    # Baris 0 pada NPY GEE adalah lintang maksimum (Utara), balik agar index 0 = min_lat (Selatan)
     z_grid = np.flipud(z_grid)
-    z_grid = gaussian_filter(z_grid, sigma=0.8)
+    z_grid = gaussian_filter(z_grid, sigma=0.5)
 
     esri_export_url = (
         "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export"
@@ -509,23 +507,21 @@ def ambil_model_medan_3d(coords_tuple, grid_n=140):
 
     return lon_grid, lat_grid, z_grid, rgb_arr
 
-def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords, eksagerasi=1.2, ada_luapan=False):
+def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords, eksagerasi=1.4, ada_luapan=False):
     """
-    Merender blok topografi 3D sesuai proporsi kontur lapangan sebenarnya (true-to-scale),
-    lengkap dengan citra satelit Esri dan aliran air hijau di lembah.
+    Merender model topografi 3D dengan kontras relief bukit-lembah yang tegas,
+    pencahayaan lereng (hillshade), serta jejak aliran limpasan hijau.
     """
     ny, nx = z_grid.shape
     z_min = float(np.nanmin(z_grid))
     z_max = float(np.nanmax(z_grid))
     z_range = max(z_max - z_min, 5.0)
 
-    # Hitung lebar area nyata dalam meter agar proporsi tinggi bukit akurat
-    span_x_m = max((float(np.max(lon_grid)) - float(np.min(lon_grid))) * 111320.0, 200.0)
-    span_y_m = max((float(np.max(lat_grid)) - float(np.min(lat_grid))) * 110574.0, 200.0)
-    z_aspect = min(0.32, max(0.08, (z_range * eksagerasi) / max(span_x_m, span_y_m) * 2.2))
+    # Skala tinggi visual adaptif agar relief bukit & lembah tetap tampak jelas (tidak pipih)
+    z_aspect = min(0.55, max(0.22, 0.24 * eksagerasi))
 
     z_scaled = z_min + (z_grid - z_min) * eksagerasi
-    offset_garis = max(0.8, z_range * eksagerasi * 0.015)
+    offset_garis = max(0.6, z_range * eksagerasi * 0.012)
 
     pil_quant = Image.fromarray(rgb_arr).quantize(colors=256, method=Image.Quantize.MEDIANCUT)
     idx_color = np.array(pil_quant, dtype=float)
@@ -574,7 +570,17 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         cmin=0,
         cmax=len(pal) - 1,
         showscale=False,
-        lighting=dict(ambient=0.90, diffuse=0.25, roughness=0.95, specular=0.05),
+        lighting=dict(ambient=0.58, diffuse=0.75, roughness=0.75, specular=0.12, fresnel=0.2),
+        lightposition=dict(x=100, y=200, z=150),
+        contours=dict(
+            z=dict(
+                show=True,
+                usecolormap=False,
+                color="rgba(255,255,255,0.22)",
+                width=1,
+                project_z=False
+            )
+        ),
         hovertemplate="Lon: %{x:.5f}<br>Lat: %{y:.5f}<br>Elevasi Asli: %{customdata:.1f} mdpl<extra></extra>",
         customdata=z_grid
     )
@@ -585,7 +591,7 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         z=stream_z,
         mode="lines",
         line=dict(color="#16a34a", width=2.2),
-        opacity=0.60,
+        opacity=0.65,
         hoverinfo="skip",
         name="Jalur Aliran Limpasan"
     )
@@ -596,7 +602,7 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
     for lo, la in zip(r_lons, r_lats):
         ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - lo)), 0, nx - 1))
         iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - la)), 0, ny - 1))
-        r_zs.append(z_scaled[iy, ix] + offset_garis * 1.3)
+        r_zs.append(z_scaled[iy, ix] + offset_garis * 1.4)
 
     river_trace = go.Scatter3d(
         x=r_lons,
@@ -630,7 +636,7 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         for lo, la, no_u, w_u in zip(b_lons, b_lats, b_nos, b_warnas):
             ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - lo)), 0, nx - 1))
             iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - la)), 0, ny - 1))
-            b_zs.append(z_scaled[iy, ix] + offset_garis * 1.5)
+            b_zs.append(z_scaled[iy, ix] + offset_garis * 1.6)
             b_texts.append(f"#{no_u} ({la:.6f}, {lo:.6f})")
             if w_u == "MERAH":
                 b_colors.append("#ff0000")
@@ -688,11 +694,11 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
             zaxis=dict(visible=False),
             bgcolor="#ffffff",
             camera=dict(
-                eye=dict(x=0.15, y=-2.15, z=1.55),
+                eye=dict(x=0.35, y=-1.85, z=1.15),
                 center=dict(x=0.0, y=0.0, z=-0.05)
             ),
             aspectmode="manual",
-            aspectratio=dict(x=1.0, y=span_y_m / span_x_m, z=z_aspect)
+            aspectratio=dict(x=1.0, y=1.05, z=z_aspect)
         ),
         updatemenus=[
             dict(
@@ -1063,7 +1069,7 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v3d3_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v4_relief_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
@@ -1204,7 +1210,11 @@ if gee_aktif and bws is not None:
 
     # BARIS BAWAH: MODEL TOPOGRAFI 3D RESOLUSI TINGGI (140x140) + ESRI IMAGERY + STREAMLINES
     try:
-        lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(tuple(tuple(c) for c in active_coords), grid_n=140)
+        lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
+            tuple(tuple(c) for c in active_coords),
+            grid_n=140,
+            cache_ver="v4_relief"
+        )
         fig_3d = buat_figure_3d_civil_copilot(
             lon_g, lat_g, z_g, rgb_g,
             bws["df_bldg"],
