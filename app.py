@@ -17,10 +17,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from PIL import Image
-import plotly.graph_objects as go
 from scipy.ndimage import gaussian_filter
 from shapely.ops import linemerge
 import streamlit as st
+import streamlit.components.v1 as components
 from streamlit_autorefresh import st_autorefresh
 from streamlit_folium import st_folium
 
@@ -457,7 +457,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v15_webgl_motion_and_orbit_fix"):
+def ambil_model_medan_3d(coords_tuple, grid_n=180, cache_ver="v16_threejs_orbit_bmkg_3d"):
     coords = list(coords_tuple)
     lons = [c[0] for c in coords]
     lats = [c[1] for c in coords]
@@ -492,7 +492,7 @@ def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v15_webgl_motion_a
     esri_export_url = (
         "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export"
         f"?bbox={min_lon},{min_lat},{max_lon},{max_lat}"
-        "&bboxSR=4326&imageSR=4326&size=800,800&format=png&f=image"
+        "&bboxSR=4326&imageSR=4326&size=768,768&format=png&f=image"
     )
     try:
         resp_rgb = requests.get(esri_export_url, timeout=25)
@@ -519,103 +519,58 @@ def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v15_webgl_motion_a
     return lon_grid, lat_grid, z_grid, rgb_arr
 
 
-def buat_figure_3d_civil_copilot(
+def render_kanvas_3d_threejs(
     lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords,
-    eksagerasi=1.1, mode_animasi_3d="loop_kontinu",
-    bmkg_rows_3hari=None, q_kap=1.74,
+    eksagerasi=1.1, bmkg_rows_3hari=None, q_kap=1.74,
     intensitas_default=0.0, debit_default=0.0, h_luap_default=0.0
 ):
+    """
+    Kanvas 3D WebGL berbasis Three.js + OrbitControls:
+    - Kamera 3D 100% bebas diputar (orbit), digeser (pan), dan di-zoom saat simulasi berjalan.
+    - Tombol '▶ Mulai Simulasi (Loop Tanpa Henti)' memutar partikel hujan & aliran permukaan secara kontinu.
+    - Tombol '🌦️ Simulasi Prediksi BMKG (72 Jam)' memutar rangkaian jadwal prediksi BMKG 3 hari ke depan
+      dan memperbarui hujan, debit, warna/lebar sungai, serta HUD waktu secara otomatis.
+    """
     ny, nx = z_grid.shape
     z_min = float(np.nanmin(z_grid))
     z_max = float(np.nanmax(z_grid))
     z_range = max(z_max - z_min, 1.0)
 
+    # Normalisasi koordinat ruang Three.js: X [-1, 1], Z [-1, 1], Y (tinggi) [0, 0.32 * eksagerasi]
     x_norm = np.linspace(-1.0, 1.0, nx)
     y_norm = np.linspace(-1.0, 1.0, ny)
     x_mesh, y_mesh = np.meshgrid(x_norm, y_norm)
+    z_vis = ((z_grid - z_min) / z_range) * (0.32 * eksagerasi)
 
-    z_norm = (z_grid - z_min) / z_range
-    z_vis = z_norm * (0.30 * eksagerasi)
-    z_top_langit = float(np.nanmax(z_vis)) + 0.34
-    offset_garis = 0.006
+    # Susun vertex medan & warna RGB
+    verts = []
+    colors = []
+    for iy in range(ny):
+        for ix in range(nx):
+            verts.extend([round(float(x_mesh[iy, ix]), 4), round(float(z_vis[iy, ix]), 4), round(float(-y_mesh[iy, ix]), 4)])
+            r, g, b = rgb_arr[iy, ix]
+            colors.extend([round(r / 255.0, 3), round(g / 255.0, 3), round(b / 255.0, 3)])
 
-    # 1. Tekstur Permukaan Satelit
-    pil_quant = Image.fromarray(rgb_arr).quantize(colors=256, method=Image.Quantize.MEDIANCUT)
-    idx_color = np.array(pil_quant, dtype=float)
-    pal = np.array(pil_quant.getpalette()[:256 * 3]).reshape(-1, 3)
-    colorscale = [[i / max(len(pal) - 1, 1), f"rgb({r},{g},{b})"] for i, (r, g, b) in enumerate(pal)]
+    indices = []
+    for iy in range(ny - 1):
+        for ix in range(nx - 1):
+            a = iy * nx + ix
+            b = a + 1
+            c = (iy + 1) * nx + ix
+            d = c + 1
+            indices.extend([a, b, c, b, d, c])
 
-    surface_trace = go.Surface(
-        x=x_mesh,
-        y=y_mesh,
-        z=z_vis,
-        surfacecolor=idx_color,
-        colorscale=colorscale,
-        cmin=0,
-        cmax=len(pal) - 1,
-        showscale=False,
-        lighting=dict(ambient=0.68, diffuse=0.72, roughness=0.78, specular=0.08),
-        lightposition=dict(x=1.5, y=2.0, z=2.5),
-        hovertemplate="Elevasi Asli: %{customdata:.1f} mdpl<extra></extra>",
-        customdata=z_grid
-    )
-
-    # 2. Alur Sungai Utama (122 Titik Manual)
-    r_lons = np.array([c[0] for c in active_coords], dtype=float)
-    r_lats = np.array([c[1] for c in active_coords], dtype=float)
-    riv_x, riv_y, riv_z, riv_elev_txt = [], [], [], []
+    # Alur Sungai Utama (122 Titik Manual)
+    riv_pts = []
     riv_ix_list, riv_iy_list = [], []
-
-    for r_lon, r_lat in zip(r_lons, r_lats):
+    for r_lon, r_lat in active_coords:
         ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - r_lon)), 0, nx - 1))
         iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - r_lat)), 0, ny - 1))
         riv_ix_list.append(ix)
         riv_iy_list.append(iy)
-        riv_x.append(x_mesh[iy, ix])
-        riv_y.append(y_mesh[iy, ix])
-        riv_z.append(z_vis[iy, ix] + offset_garis * 1.4)
-        riv_elev_txt.append(f"Alur Sungai Utama ({r_lat:.5f}, {r_lon:.5f}) | Elev: {z_grid[iy, ix]:.1f} mdpl")
+        riv_pts.append([round(float(x_mesh[iy, ix]), 4), round(float(z_vis[iy, ix] + 0.008), 4), round(float(-y_mesh[iy, ix]), 4)])
 
-    lebar_awal = min(11.0, 5.2 + (debit_default * 0.55))
-    warna_awal = "#ff2a55" if h_luap_default > 0 else "#00f5ff"
-
-    river_line_trace = go.Scatter3d(
-        x=riv_x,
-        y=riv_y,
-        z=riv_z,
-        mode="lines",
-        line=dict(color=warna_awal, width=lebar_awal),
-        opacity=0.98,
-        text=riv_elev_txt,
-        hovertemplate="%{text}<extra></extra>",
-        name="Garis Alur Sungai Utama"
-    )
-
-    hulu_trace = go.Scatter3d(
-        x=[riv_x[0]],
-        y=[riv_y[0]],
-        z=[riv_z[0] + offset_garis * 1.5],
-        mode="markers+text",
-        marker=dict(size=5.5, color="#0284c7", symbol="diamond"),
-        text=["HULU SUNGAI"],
-        textposition="top center",
-        textfont=dict(color="#0369a1", size=10, family="Arial Black"),
-        name="Hulu Sungai"
-    )
-
-    ctrl_trace = go.Scatter3d(
-        x=[riv_x[-1]],
-        y=[riv_y[-1]],
-        z=[riv_z[-1] + offset_garis * 2.0],
-        mode="markers+text",
-        marker=dict(size=6.0, color="#dc2626", symbol="square"),
-        text=["TITIK KONTROL (HILIR)"],
-        textposition="bottom right",
-        textfont=dict(color="#dc2626", size=10, family="Arial Black"),
-        name="Titik Kontrol"
-    )
-
-    # 3. Mesin Partikel Sirkulasi Kontinu
+    # Jalur Limpasan & Partikel Air Permukaan
     z_hydro = gaussian_filter(z_grid, sigma=1.6)
     river_mask = np.zeros((ny, nx), dtype=bool)
     for ix_r, iy_r in zip(riv_ix_list, riv_iy_list):
@@ -629,282 +584,459 @@ def buat_figure_3d_civil_copilot(
     vy /= norm
 
     rng = np.random.default_rng(101)
-    n_particles = 420
-    n_cycle = 36
+    n_particles = 520
+    n_steps = 40
+    px = rng.uniform(5, nx - 6, size=n_particles)
+    py = rng.uniform(5, ny - 6, size=n_particles)
 
-    px_init = rng.uniform(6, nx - 7, size=n_particles)
-    py_init = rng.uniform(6, ny - 7, size=n_particles)
-    phase_offset = rng.integers(0, n_cycle, size=n_particles)
-
-    path_x = np.zeros((n_cycle, n_particles))
-    path_y = np.zeros((n_cycle, n_particles))
-    path_z = np.zeros((n_cycle, n_particles))
-
-    px = px_init.copy()
-    py = py_init.copy()
-    for step_k in range(n_cycle):
+    particle_paths = np.zeros((n_particles, n_steps, 3))
+    for s in range(n_steps):
         ix = np.clip(np.round(px).astype(int), 0, nx - 1)
         iy = np.clip(np.round(py).astype(int), 0, ny - 1)
-        path_x[step_k] = x_mesh[iy, ix]
-        path_y[step_k] = y_mesh[iy, ix]
-        path_z[step_k] = z_vis[iy, ix] + offset_garis
+        particle_paths[:, s, 0] = np.round(x_mesh[iy, ix], 4)
+        particle_paths[:, s, 1] = np.round(z_vis[iy, ix] + 0.006, 4)
+        particle_paths[:, s, 2] = np.round(-y_mesh[iy, ix], 4)
 
         hit = river_mask[iy, ix]
-        spd = np.where(hit, 0.35, 1.55)
+        spd = np.where(hit, 0.35, 1.45)
         px = np.clip(px + vx[iy, ix] * spd, 2, nx - 3)
         py = np.clip(py + vy[iy, ix] * spd, 2, ny - 3)
 
-    full_flow_x, full_flow_y, full_flow_z = [], [], []
-    for p_i in range(0, n_particles, 2):
-        for s_i in range(0, n_cycle, 2):
-            full_flow_x.append(path_x[s_i, p_i])
-            full_flow_y.append(path_y[s_i, p_i])
-            full_flow_z.append(path_z[s_i, p_i])
-        full_flow_x.append(None)
-        full_flow_y.append(None)
-        full_flow_z.append(None)
-
-    stream_full_trace = go.Scatter3d(
-        x=full_flow_x,
-        y=full_flow_y,
-        z=full_flow_z,
-        mode="lines",
-        line=dict(color="#16a34a", width=1.8),
-        opacity=0.58,
-        hoverinfo="skip",
-        name="Jalur Limpasan ke Sungai"
-    )
-
-    def get_particle_positions(t_idx):
-        age = (t_idx + phase_offset) % n_cycle
-        p_idx = np.arange(n_particles)
-        return path_x[age, p_idx], path_y[age, p_idx], path_z[age, p_idx]
-
-    p0_x, p0_y, p0_z = get_particle_positions(0)
-    particle_trace = go.Scatter3d(
-        x=p0_x,
-        y=p0_y,
-        z=p0_z,
-        mode="markers",
-        marker=dict(size=3.0, color="#39ff14", opacity=0.98),
-        hoverinfo="skip",
-        name="Aliran Air Permukaan"
-    )
-
-    # 3B. Tetesan Hujan Jatuh dari Langit
-    max_raindrops = 300
-    rx_0 = rng.uniform(-0.95, 0.95, size=max_raindrops)
-    ry_0 = rng.uniform(-0.95, 0.95, size=max_raindrops)
-    rz_phase = rng.uniform(0.0, 1.0, size=max_raindrops)
-    ix_r_all = np.clip(((rx_0 + 1.0) * 0.5 * (nx - 1)).astype(int), 0, nx - 1)
-    iy_r_all = np.clip(((ry_0 + 1.0) * 0.5 * (ny - 1)).astype(int), 0, ny - 1)
-    z_tanah_all = z_vis[iy_r_all, ix_r_all] + offset_garis
-
-    def get_rain_streaks(t_idx, intensitas_mm):
-        if intensitas_mm <= 0.1:
-            return [None], [None], [None]
-        faktor = min(1.0, max(0.08, intensitas_mm / 40.0))
-        n_aktif = int(70 + faktor * (max_raindrops - 70))
-        prog = (rz_phase[:n_aktif] + (t_idx * (0.09 + 0.04 * faktor))) % 1.0
-        z_t = z_tanah_all[:n_aktif]
-        rz_step = z_top_langit - prog * (z_top_langit - z_t)
-        dz_s = 0.025 + 0.018 * faktor
-
-        sx, sy, sz = [], [], []
-        for k in range(n_aktif):
-            sx.extend([rx_0[k], rx_0[k] + 0.004, None])
-            sy.extend([ry_0[k], ry_0[k], None])
-            sz.extend([rz_step[k], max(z_t[k], rz_step[k] - dz_s), None])
-        return sx, sy, sz
-
-    r0_x, r0_y, r0_z = get_rain_streaks(0, intensitas_default)
-    rain_fall_trace = go.Scatter3d(
-        x=r0_x,
-        y=r0_y,
-        z=r0_z,
-        mode="lines",
-        line=dict(color="#38bdf8", width=2.1),
-        opacity=0.84,
-        hoverinfo="skip",
-        name="Hujan Turun (Prediksi BMKG)"
-    )
-
-    traces = [surface_trace, stream_full_trace, particle_trace, rain_fall_trace, river_line_trace, hulu_trace, ctrl_trace]
-    particle_trace_idx = 2
-    rain_trace_idx = 3
-    river_trace_idx = 4
-
-    # 4. Titik Rumah Koridor 150 m
+    # Titik Rumah Koridor 150m
+    bldg_pts = []
     if df_bldg is not None and not df_bldg.empty:
-        bx_list, by_list, bz_list, b_colors, b_sizes, b_texts = [], [], [], [], [], []
         for _, rb in df_bldg.iterrows():
             ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - rb["Longitude"])), 0, nx - 1))
             iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - rb["Latitude"])), 0, ny - 1))
             w_kat = rb.get("_warna", "BIRU")
+            col_hex = "#ff0000" if w_kat == "MERAH" else ("#ff8800" if w_kat == "ORANYE" else "#38bdf8")
+            bldg_pts.append({
+                "x": round(float(x_mesh[iy, ix]), 4),
+                "y": round(float(z_vis[iy, ix] + 0.011), 4),
+                "z": round(float(-y_mesh[iy, ix]), 4),
+                "color": col_hex
+            })
 
-            bx_list.append(x_mesh[iy, ix])
-            by_list.append(y_mesh[iy, ix])
-            bz_list.append(z_vis[iy, ix] + offset_garis * 1.6)
+    bmkg_timeline = bmkg_rows_3hari if bmkg_rows_3hari else [
+        {"Waktu (WITA)": "Saat Ini", "Cuaca BMKG": "Normal", "Hujan (mm/jam)": intensitas_default, "Debit (m³/s)": debit_default}
+    ]
 
-            if w_kat == "MERAH":
-                b_colors.append("#ff0000")
-                b_sizes.append(5.5)
-                status_str = "TERDAMPAK LUAPAN"
-            elif w_kat == "ORANYE":
-                b_colors.append("#ff8800")
-                b_sizes.append(4.8)
-                status_str = "WASPADA / BANTARAN"
-            else:
-                b_colors.append("#38bdf8")
-                b_sizes.append(3.8)
-                status_str = "AMAN (Koridor 150m)"
+    scene_payload = {
+        "verts": verts,
+        "colors": colors,
+        "indices": indices,
+        "riv_pts": riv_pts,
+        "paths": particle_paths.tolist(),
+        "bldgs": bldg_pts,
+        "bmkg": bmkg_timeline,
+        "q_kap": round(float(q_kap), 2),
+        "default_rain": round(float(intensitas_default), 2),
+        "default_q": round(float(debit_default), 2),
+        "default_luap": round(float(h_luap_default), 2)
+    }
 
-            b_texts.append(
-                f"Rumah #{rb['No']} [{status_str}]<br>"
-                f"Koordinat: {rb['Latitude']:.6f}, {rb['Longitude']:.6f}<br>"
-                f"Jarak ke Sungai: {rb['Jarak Sungai (m)']} m"
-            )
+    html_code = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8" />
+      <style>
+        html, body {{
+          margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+          background: #ffffff; font-family: 'Segoe UI', Arial, sans-serif;
+        }}
+        #canvas-wrap {{
+          position: relative; width: 100%; height: 700px; background: #ffffff;
+          border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden;
+        }}
+        #toolbar {{
+          position: absolute; top: 12px; left: 12px; z-index: 20;
+          display: flex; flex-wrap: wrap; gap: 8px;
+        }}
+        .btn-sim {{
+          background: rgba(255, 255, 255, 0.95);
+          border: 1.5px solid #0284c7;
+          color: #0f172a;
+          font-size: 12px;
+          font-weight: 700;
+          padding: 7px 12px;
+          border-radius: 8px;
+          cursor: pointer;
+          box-shadow: 0 2px 6px rgba(0,0,0,0.08);
+          transition: all 0.15s ease;
+        }}
+        .btn-sim:hover {{ background: #e0f2fe; }}
+        .btn-sim.active {{
+          background: #0284c7;
+          color: #ffffff;
+        }}
+        .btn-pause {{ border-color: #64748b; }}
+        #hud-status {{
+          position: absolute; top: 12px; right: 12px; z-index: 20;
+          background: rgba(255, 255, 255, 0.94);
+          border: 1px solid #cbd5e1;
+          border-radius: 8px;
+          padding: 8px 12px;
+          font-size: 12px;
+          color: #0f172a;
+          box-shadow: 0 2px 6px rgba(0,0,0,0.06);
+          min-width: 245px;
+        }}
+        #legend-box {{
+          position: absolute; bottom: 48px; right: 12px; z-index: 20;
+          background: rgba(255, 255, 255, 0.90);
+          border: 1px solid #cbd5e1;
+          border-radius: 8px;
+          padding: 7px 11px;
+          font-size: 11px;
+          color: #334155;
+        }}
+        .leg-item {{ display: flex; align-items: center; gap: 6px; margin: 2px 0; }}
+        .dot {{ width: 10px; height: 10px; border-radius: 50%; display: inline-block; }}
+        #timeline-bar {{
+          position: absolute; bottom: 10px; left: 12px; right: 12px; z-index: 20;
+          background: rgba(255, 255, 255, 0.94);
+          border: 1px solid #cbd5e1;
+          border-radius: 8px;
+          padding: 5px 12px;
+          display: flex; align-items: center; gap: 10px;
+          font-size: 11.5px; color: #0f172a;
+        }}
+        #bmkg-slider {{ flex: 1; cursor: pointer; }}
+      </style>
+      <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+      <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    </head>
+    <body>
+      <div id="canvas-wrap">
+        <div id="toolbar">
+          <button id="btn-loop" class="btn-sim active">▶ Mulai Simulasi (Loop Tanpa Henti)</button>
+          <button id="btn-bmkg" class="btn-sim">🌦️ Simulasi Prediksi BMKG (72 Jam)</button>
+          <button id="btn-pause" class="btn-sim btn-pause">⏸ Jeda</button>
+        </div>
 
-        traces.append(
-            go.Scatter3d(
-                x=bx_list,
-                y=by_list,
-                z=bz_list,
-                mode="markers",
-                marker=dict(
-                    size=b_sizes,
-                    color=b_colors,
-                    opacity=0.95,
-                    line=dict(color="#ffffff", width=0.6)
-                ),
-                text=b_texts,
-                hovertemplate="%{text}<extra></extra>",
-                name="Titik Rumah Koridor 150m"
-            )
-        )
+        <div id="hud-status">
+          <div style="font-weight:800; color:#0284c7; margin-bottom:2px;" id="hud-mode">🔄 MODE: LOOP ALIRAN KONTINU</div>
+          <div id="hud-time">Waktu: Puncak Simulasi</div>
+          <div id="hud-rain">Hujan: 0.0 mm/jam | Debit: 0.00 m³/dtk</div>
+          <div id="hud-stat" style="font-weight:700; margin-top:2px;">Status: AMAN</div>
+        </div>
 
-    # ==========================================================================
-    # BANGUN FRAMES SESUAI MODE YANG DIPILIH (WEBGL 3D WAJIB redraw=True + args=[None])
-    # ==========================================================================
-    frames = []
-    if mode_animasi_3d == "bmkg_72jam":
-        slots_jadwal = bmkg_rows_3hari if bmkg_rows_3hari else [
-            {"Waktu (WITA)": "Saat Ini", "Cuaca BMKG": "Normal", "Hujan (mm/jam)": intensitas_default, "Debit (m³/s)": debit_default}
-        ]
-        step_counter = 0
-        for idx_s, row_s in enumerate(slots_jadwal):
-            i_slot = float(row_s.get("Hujan (mm/jam)", 0.0))
-            q_slot = float(row_s.get("Debit (m³/s)", 0.0))
-            meluap_slot = q_slot > q_kap
-            w_sungai_slot = "#ff2a55" if meluap_slot else ("#f59e0b" if i_slot > 0.1 else "#00f5ff")
-            l_sungai_slot = min(11.5, 5.2 + (q_slot * 0.6))
+        <div id="legend-box">
+          <div class="leg-item"><span class="dot" style="background:#00f5ff;"></span> Alur Sungai Utama (Normal)</div>
+          <div class="leg-item"><span class="dot" style="background:#ff2a55;"></span> Alur Sungai Meluap (&gt; Q_kap)</div>
+          <div class="leg-item"><span class="dot" style="background:#39ff14;"></span> Aliran Air Permukaan</div>
+          <div class="leg-item"><span class="dot" style="background:#38bdf8;"></span> Hujan Turun &amp; Rumah Koridor 150m</div>
+          <div class="leg-item"><span class="dot" style="background:#ff0000;"></span> Rumah Terdampak Luapan</div>
+        </div>
 
-            for sub in range(2):
-                px_b, py_b, pz_b = get_particle_positions(step_counter)
-                rx_b, ry_b, rz_b = get_rain_streaks(step_counter, i_slot)
-                frames.append(
-                    go.Frame(
-                        name=f"f{step_counter}",
-                        data=[
-                            go.Scatter3d(x=px_b, y=py_b, z=pz_b),
-                            go.Scatter3d(x=rx_b, y=ry_b, z=rz_b),
-                            go.Scatter3d(line=dict(color=w_sungai_slot, width=l_sungai_slot))
-                        ],
-                        traces=[particle_trace_idx, rain_trace_idx, river_trace_idx]
-                    )
-                )
-                step_counter += 1
-        durasi_frame_ms = 420
-    else:
-        for k in range(n_cycle):
-            px_k, py_k, pz_k = get_particle_positions(k)
-            rx_k, ry_k, rz_k = get_rain_streaks(k, intensitas_default)
-            frames.append(
-                go.Frame(
-                    name=f"f{k}",
-                    data=[
-                        go.Scatter3d(x=px_k, y=py_k, z=pz_k),
-                        go.Scatter3d(x=rx_k, y=ry_k, z=rz_k),
-                        go.Scatter3d(line=dict(color=warna_awal, width=lebar_awal))
-                    ],
-                    traces=[particle_trace_idx, rain_trace_idx, river_trace_idx]
-                )
-            )
-        durasi_frame_ms = 240
+        <div id="timeline-bar">
+          <span style="font-weight:700;">Jadwal BMKG:</span>
+          <input type="range" id="bmkg-slider" min="0" max="23" value="0" step="1" />
+          <span id="slider-label" style="font-weight:700; min-width:130px; text-align:right;">Slot #1</span>
+        </div>
+      </div>
 
-    fig = go.Figure(data=traces, frames=frames)
-    fig.update_layout(
-        height=700,
-        margin=dict(l=0, r=0, t=0, b=0),
-        paper_bgcolor="#ffffff",
-        uirevision="pertahankan_kamera_3d",
-        legend=dict(
-            x=0.99,
-            y=0.97,
-            xanchor="right",
-            yanchor="top",
-            bgcolor="rgba(255, 255, 255, 0.88)",
-            bordercolor="#cbd5e1",
-            borderwidth=1,
-            font=dict(size=11, color="#0f172a")
-        ),
-        scene=dict(
-            xaxis=dict(visible=False),
-            yaxis=dict(visible=False),
-            zaxis=dict(visible=False),
-            bgcolor="#ffffff",
-            dragmode="orbit",
-            uirevision="pertahankan_kamera_3d",
-            camera=dict(
-                eye=dict(x=0.0, y=-1.35, z=1.65),
-                center=dict(x=0.0, y=0.0, z=0.0),
-                up=dict(x=0.0, y=0.0, z=1.0)
-            ),
-            aspectmode="data"
-        ),
-        updatemenus=[
-            dict(
-                type="buttons",
-                direction="right",
-                showactive=True,
-                x=0.015,
-                y=0.97,
-                xanchor="left",
-                yanchor="top",
-                bgcolor="rgba(255, 255, 255, 0.95)",
-                bordercolor="#0284c7",
-                font=dict(color="#0f172a", size=12),
-                buttons=[
-                    dict(
-                        label="▶ Mulai Simulasi",
-                        method="animate",
-                        args=[
-                            None,
-                            dict(
-                                frame=dict(duration=durasi_frame_ms, redraw=True),
-                                transition=dict(duration=0),
-                                fromcurrent=True,
-                                mode="immediate"
-                            )
-                        ]
-                    ),
-                    dict(
-                        label="⏸ Jeda",
-                        method="animate",
-                        args=[
-                            [None],
-                            dict(
-                                frame=dict(duration=0, redraw=False),
-                                transition=dict(duration=0),
-                                mode="immediate"
-                            )
-                        ]
-                    )
-                ]
-            )
-        ]
-    )
-    return fig
+      <script>
+        const DATA = {json.dumps(scene_payload)};
+        const container = document.getElementById('canvas-wrap');
+
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0xffffff);
+
+        const camera = new THREE.PerspectiveCamera(45, container.clientWidth / container.clientHeight, 0.01, 100);
+        camera.position.set(0.0, 1.55, 1.45);
+
+        const renderer = new THREE.WebGLRenderer({{ antialias: true }});
+        renderer.setSize(container.clientWidth, container.clientHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        container.appendChild(renderer.domElement);
+
+        // OrbitControls bebas 360 derajat setiap saat
+        const controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.07;
+        controls.enableRotate = true;
+        controls.enableZoom = true;
+        controls.enablePan = true;
+        controls.target.set(0, 0.08, 0);
+        controls.update();
+
+        // Pencahayaan
+        const ambLight = new THREE.AmbientLight(0xffffff, 0.85);
+        scene.add(ambLight);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.45);
+        dirLight.position.set(1.5, 3.0, 2.0);
+        scene.add(dirLight);
+
+        // 1. Medan Topografi 3D + Citra Satelit
+        const terrainGeo = new THREE.BufferGeometry();
+        terrainGeo.setAttribute('position', new THREE.Float32BufferAttribute(DATA.verts, 3));
+        terrainGeo.setAttribute('color', new THREE.Float32BufferAttribute(DATA.colors, 3));
+        terrainGeo.setIndex(DATA.indices);
+        terrainGeo.computeVertexNormals();
+
+        const terrainMat = new THREE.MeshLambertMaterial({{
+          vertexColors: true,
+          side: THREE.DoubleSide
+        }});
+        const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
+        scene.add(terrainMesh);
+
+        // 2. Garis Alur Sungai Utama (3D Tube agar ketebalan bisa berubah dinamis)
+        const rivVectors = DATA.riv_pts.map(p => new THREE.Vector3(p[0], p[1], p[2]));
+        const rivCurve = new THREE.CatmullRomCurve3(rivVectors);
+        const rivGeo = new THREE.TubeGeometry(rivCurve, 220, 0.0085, 8, false);
+        const rivMat = new THREE.MeshBasicMaterial({{ color: 0x00f5ff }});
+        const rivMesh = new THREE.Mesh(rivGeo, rivMat);
+        scene.add(rivMesh);
+
+        // Penanda Hulu & Hilir
+        const huluMesh = new THREE.Mesh(
+          new THREE.SphereGeometry(0.018, 12, 12),
+          new THREE.MeshBasicMaterial({{ color: 0x0284c7 }})
+        );
+        huluMesh.position.copy(rivVectors[0]);
+        scene.add(huluMesh);
+
+        const hilirMesh = new THREE.Mesh(
+          new THREE.SphereGeometry(0.018, 12, 12),
+          new THREE.MeshBasicMaterial({{ color: 0xdc2626 }})
+        );
+        hilirMesh.position.copy(rivVectors[rivVectors.length - 1]);
+        scene.add(hilirMesh);
+
+        // 3. Garis Jejak Limpasan Statis + Partikel Aliran Bergerak Tanpa Henti
+        const paths = DATA.paths;
+        const nPart = paths.length;
+        const nSteps = paths[0].length;
+
+        const traceVerts = [];
+        for (let i = 0; i < nPart; i += 2) {{
+          for (let s = 0; s < nSteps - 1; s++) {{
+            traceVerts.push(paths[i][s][0], paths[i][s][1], paths[i][s][2]);
+            traceVerts.push(paths[i][s+1][0], paths[i][s+1][1], paths[i][s+1][2]);
+          }}
+        }}
+        const traceGeo = new THREE.BufferGeometry();
+        traceGeo.setAttribute('position', new THREE.Float32BufferAttribute(traceVerts, 3));
+        const traceLines = new THREE.LineSegments(
+          traceGeo,
+          new THREE.LineBasicMaterial({{ color: 0x16a34a, transparent: true, opacity: 0.45 }})
+        );
+        scene.add(traceLines);
+
+        // Partikel hijau neon bergerak
+        const partPositions = new Float32Array(nPart * 3);
+        const partOffsets = new Float32Array(nPart);
+        for (let i = 0; i < nPart; i++) {{
+          partOffsets[i] = Math.random() * nSteps;
+          partPositions[i * 3] = paths[i][0][0];
+          partPositions[i * 3 + 1] = paths[i][0][1];
+          partPositions[i * 3 + 2] = paths[i][0][2];
+        }}
+        const partGeo = new THREE.BufferGeometry();
+        partGeo.setAttribute('position', new THREE.BufferAttribute(partPositions, 3));
+        const partPoints = new THREE.Points(
+          partGeo,
+          new THREE.PointsMaterial({{ color: 0x39ff14, size: 0.015 }})
+        );
+        scene.add(partPoints);
+
+        // 4. Tetesan Hujan Jatuh dari Langit
+        const maxRain = 450;
+        const rainPos = new Float32Array(maxRain * 2 * 3);
+        const rainX = new Float32Array(maxRain);
+        const rainZ = new Float32Array(maxRain);
+        const rainY = new Float32Array(maxRain);
+        for (let r = 0; r < maxRain; r++) {{
+          rainX[r] = (Math.random() * 1.9) - 0.95;
+          rainZ[r] = (Math.random() * 1.9) - 0.95;
+          rainY[r] = Math.random() * 0.75;
+        }}
+        const rainGeo = new THREE.BufferGeometry();
+        rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos, 3));
+        const rainLines = new THREE.LineSegments(
+          rainGeo,
+          new THREE.LineBasicMaterial({{ color: 0x38bdf8, transparent: true, opacity: 0.85 }})
+        );
+        scene.add(rainLines);
+
+        // 5. Titik Rumah Koridor 150m
+        DATA.bldgs.forEach(b => {{
+          const m = new THREE.Mesh(
+            new THREE.SphereGeometry(b.color === '#ff0000' ? 0.013 : 0.009, 10, 10),
+            new THREE.MeshBasicMaterial({{ color: b.color }})
+          );
+          m.position.set(b.x, b.y, b.z);
+          scene.add(m);
+        }});
+
+        // Kontrol State Simulasi
+        let simMode = 'loop'; // 'loop' | 'bmkg'
+        let isPaused = false;
+        let bmkgIdx = 0;
+        let bmkgTimer = 0;
+        let flowClock = 0;
+
+        const slider = document.getElementById('bmkg-slider');
+        const sliderLabel = document.getElementById('slider-label');
+        slider.max = Math.max(0, DATA.bmkg.length - 1);
+
+        const btnLoop = document.getElementById('btn-loop');
+        const btnBmkg = document.getElementById('btn-bmkg');
+        const btnPause = document.getElementById('btn-pause');
+
+        function setActiveBtn(btn) {{
+          [btnLoop, btnBmkg, btnPause].forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+        }}
+
+        btnLoop.onclick = () => {{
+          simMode = 'loop';
+          isPaused = false;
+          setActiveBtn(btnLoop);
+        }};
+
+        btnBmkg.onclick = () => {{
+          simMode = 'bmkg';
+          isPaused = false;
+          setActiveBtn(btnBmkg);
+        }};
+
+        btnPause.onclick = () => {{
+          isPaused = true;
+          setActiveBtn(btnPause);
+        }};
+
+        slider.oninput = (e) => {{
+          bmkgIdx = parseInt(e.target.value, 10);
+          simMode = 'bmkg';
+          setActiveBtn(btnBmkg);
+        }};
+
+        function updateHUDandRiver(rainMm, debitQ, timeText, cuacaText) {{
+          const meluap = debitQ > DATA.q_kap;
+          if (meluap) {{
+            rivMat.color.setHex(0xff2a55);
+            rivMesh.scale.set(1.45, 1.45, 1.45);
+          }} else if (rainMm > 0.1) {{
+            rivMat.color.setHex(0xf59e0b);
+            rivMesh.scale.set(1.15, 1.15, 1.15);
+          }} else {{
+            rivMat.color.setHex(0x00f5ff);
+            rivMesh.scale.set(1.0, 1.0, 1.0);
+          }}
+
+          document.getElementById('hud-mode').innerText =
+            simMode === 'bmkg' ? '🌦️ MODE: PREDIKSI HUJAN BMKG (72 JAM)' : '🔄 MODE: LOOP ALIRAN KONTINU';
+          document.getElementById('hud-time').innerText = `Jadwal: ${{timeText}} (${{cuacaText}})`;
+          document.getElementById('hud-rain').innerText =
+            `Hujan: ${{rainMm.toFixed(1)}} mm/jam | Debit: ${{debitQ.toFixed(2)}} m³/dtk`;
+          const statEl = document.getElementById('hud-stat');
+          if (meluap) {{
+            statEl.innerText = `Status: 🚨 MELUAP (Kapasitas ${{DATA.q_kap}} m³/dtk)`;
+            statEl.style.color = '#dc2626';
+          }} else if (rainMm > 0.1) {{
+            statEl.innerText = 'Status: 🌧️ HUJAN TURUN (Tertampung)';
+            statEl.style.color = '#d97706';
+          }} else {{
+            statEl.innerText = 'Status: ✅ AMAN TERTAMPUNG';
+            statEl.style.color = '#16a34a';
+          }}
+        }}
+
+        let lastTime = performance.now();
+        function animate(now) {{
+          requestAnimationFrame(animate);
+          const dt = Math.min((now - lastTime) / 1000, 0.1);
+          lastTime = now;
+
+          // Selalu update OrbitControls agar rotasi mouse 100% mulus bahkan saat jeda atau simulasi
+          controls.update();
+
+          let curRain = DATA.default_rain;
+          let curDebit = DATA.default_q;
+          let curTime = 'Puncak 72 Jam';
+          let curCuaca = 'Simulasi Aktif';
+
+          if (simMode === 'bmkg' && DATA.bmkg.length > 0) {{
+            if (!isPaused) {{
+              bmkgTimer += dt;
+              if (bmkgTimer >= 1.1) {{
+                bmkgTimer = 0;
+                bmkgIdx = (bmkgIdx + 1) % DATA.bmkg.length;
+                slider.value = bmkgIdx;
+              }}
+            }}
+            const slot = DATA.bmkg[bmkgIdx];
+            curRain = parseFloat(slot['Hujan (mm/jam)'] || 0);
+            curDebit = parseFloat(slot['Debit (m³/s)'] || 0);
+            curTime = slot['Waktu (WITA)'] || `Slot #${{bmkgIdx + 1}}`;
+            curCuaca = slot['Cuaca BMKG'] || '-';
+            sliderLabel.innerText = `${{curTime}} (${{curRain.toFixed(1)}} mm)`;
+          }} else {{
+            const slot0 = DATA.bmkg[bmkgIdx] || {{}};
+            sliderLabel.innerText = `${{slot0['Waktu (WITA)'] || 'Slot #1'}}`;
+          }}
+
+          updateHUDandRiver(curRain, curDebit, curTime, curCuaca);
+
+          if (!isPaused) {{
+            // Gerakkan partikel air permukaan terus-menerus
+            flowClock += dt * (8.0 + Math.min(curRain, 50) * 0.2);
+            const posArr = partGeo.attributes.position.array;
+            for (let i = 0; i < nPart; i++) {{
+              const age = (flowClock + partOffsets[i]) % (nSteps - 1);
+              const idx0 = Math.floor(age);
+              const frac = age - idx0;
+              const p0 = paths[i][idx0];
+              const p1 = paths[i][idx0 + 1];
+              posArr[i * 3] = p0[0] + (p1[0] - p0[0]) * frac;
+              posArr[i * 3 + 1] = p0[1] + (p1[1] - p0[1]) * frac;
+              posArr[i * 3 + 2] = p0[2] + (p1[2] - p0[2]) * frac;
+            }}
+            partGeo.attributes.position.needsUpdate = true;
+
+            // Gerakkan rintik hujan jatuh dari langit
+            const rArr = rainGeo.attributes.position.array;
+            const activeDrops = curRain <= 0.1 ? 0 : Math.min(maxRain, Math.floor(80 + (curRain / 45) * (maxRain - 80)));
+            const fallSpeed = 0.65 + Math.min(curRain, 60) * 0.015;
+            for (let r = 0; r < maxRain; r++) {{
+              const base = r * 6;
+              if (r >= activeDrops) {{
+                rArr[base] = rArr[base+1] = rArr[base+2] = 0;
+                rArr[base+3] = rArr[base+4] = rArr[base+5] = 0;
+              }} else {{
+                rainY[r] -= dt * fallSpeed;
+                if (rainY[r] < 0.02) rainY[r] = 0.72 + Math.random() * 0.1;
+                rArr[base] = rainX[r];
+                rArr[base+1] = rainY[r];
+                rArr[base+2] = rainZ[r];
+                rArr[base+3] = rainX[r] + 0.005;
+                rArr[base+4] = Math.max(0.02, rainY[r] - 0.035);
+                rArr[base+5] = rainZ[r];
+              }}
+            }}
+            rainGeo.attributes.position.needsUpdate = true;
+          }}
+
+          renderer.render(scene, camera);
+        }}
+
+        window.addEventListener('resize', () => {{
+          camera.aspect = container.clientWidth / container.clientHeight;
+          camera.updateProjectionMatrix();
+          renderer.setSize(container.clientWidth, container.clientHeight);
+        }});
+
+        animate(performance.now());
+      </script>
+    </body>
+    </html>
+    """
+    components.html(html_code, height=710)
+
 
 def buat_grafik_penampang_melintang(bentuk, b_w, h_b, h_air_sekarang, h_air_maks):
     fig, ax = plt.subplots(figsize=(5.5, 4.6))
@@ -1243,7 +1375,7 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v15_webgl_motion_and_orbit_fix_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v16_threejs_orbit_bmkg_3d_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
@@ -1418,41 +1550,27 @@ if gee_aktif and bws is not None:
         df_bmkg_3d = pd.DataFrame(bmkg_rows_3hari)
         st.dataframe(df_bmkg_3d, width="stretch", height=225, hide_index=True)
 
-    # PILIHAN MODE ANIMASI PETA 3D
-    st.divider()
-    pilihan_mode_3d = st.radio(
-        "Pilih Mode Animasi Peta 3D (Lalu Klik '▶ Mulai Simulasi' di Pojok Kiri Atas Peta 3D):",
-        [
-            "🔄 Simulasi Aliran Kontinu (Loop Tanpa Henti)",
-            "🌦️ Simulasi Mengikuti Prediksi Hujan BMKG (72 Jam)"
-        ],
-        horizontal=True
-    )
-    kode_mode_animasi = "bmkg_72jam" if "BMKG" in pilihan_mode_3d else "loop_kontinu"
-
-    # BARIS BAWAH: MODEL TOPOGRAFI 3D
+    # BARIS BAWAH: KANVAS 3D THREE.JS (ROTASI ORBIT 360° BEBAS + SIMULASI LOOP & BMKG 72 JAM)
     try:
         lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
             tuple(tuple(c) for c in active_coords),
-            grid_n=220,
-            cache_ver="v15_webgl_motion_and_orbit_fix"
+            grid_n=180,
+            cache_ver="v16_threejs_orbit_bmkg_3d"
         )
-        fig_3d = buat_figure_3d_civil_copilot(
+        render_kanvas_3d_threejs(
             lon_g, lat_g, z_g, rgb_g,
             bws["df_bldg"],
             active_coords,
             eksagerasi=eksagerasi_z,
-            mode_animasi_3d=kode_mode_animasi,
             bmkg_rows_3hari=bmkg_rows_3hari,
             q_kap=bws["Q_kap"],
             intensitas_default=intensitas_puncak_bmkg,
             debit_default=q_puncak_simulasi,
             h_luap_default=puncak_muka_air_m
         )
-        st.plotly_chart(fig_3d, width="stretch", config={"displayModeBar": True})
         st.caption(
-            f"🎮 **Petunjuk:** Pilih mode di atas, lalu klik **▶ Mulai Simulasi** di dalam peta 3D. "
-            f"Partikel aliran dan rintik hujan akan bergerak terus tanpa henti dan kamera 3D bebas diputar (*orbital rotation*)."
+            "🎮 **Kontrol Peta 3D (WebGL 60 FPS):** Tahan klik kiri mouse untuk memutar 360° (*orbit*), klik kanan untuk menggeser (*pan*), "
+            "dan *scroll* roda mouse untuk *zoom* kapan saja baik saat simulasi **Loop Tanpa Henti** maupun **Simulasi Prediksi BMKG (72 Jam)** berjalan."
         )
     except Exception as err_3d:
         st.warning(f"Render medan 3D sedang memuat ulang: {err_3d}")
