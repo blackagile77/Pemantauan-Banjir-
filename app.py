@@ -457,7 +457,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=180, cache_ver="v17_ribbon_water_and_realistic_bmkg"):
+def ambil_model_medan_3d(coords_tuple, grid_n=180, cache_ver="v18_layout_swap_3d_extruded_roofs"):
     coords = list(coords_tuple)
     lons = [c[0] for c in coords]
     lats = [c[1] for c in coords]
@@ -519,6 +519,28 @@ def ambil_model_medan_3d(coords_tuple, grid_n=180, cache_ver="v17_ribbon_water_a
     return lon_grid, lat_grid, z_grid, rgb_arr
 
 
+def ekstrak_ring_poligon_atap(geom_dict, lon_c, lat_c, luas_m2):
+    """Mengekstrak ring koordinat [lon, lat] asli atap bangunan, atau fallback persegi sesuai luas."""
+    if isinstance(geom_dict, dict):
+        gtype = geom_dict.get("type")
+        coords = geom_dict.get("coordinates")
+        if gtype == "Polygon" and coords and len(coords[0]) >= 3:
+            return coords[0]
+        elif gtype == "MultiPolygon" and coords and coords[0] and len(coords[0][0]) >= 3:
+            return coords[0][0]
+    # Fallback jika centroid dari ESA WorldCover tidak punya poligon tapak
+    sisi_m = max(6.0, min(18.0, np.sqrt(max(luas_m2, 36.0))))
+    dlon = (sisi_m * 0.5) / 111320.0
+    dlat = (sisi_m * 0.5) / 110574.0
+    return [
+        [lon_c - dlon, lat_c - dlat],
+        [lon_c + dlon, lat_c - dlat],
+        [lon_c + dlon, lat_c + dlat],
+        [lon_c - dlon, lat_c + dlat],
+        [lon_c - dlon, lat_c - dlat]
+    ]
+
+
 def render_kanvas_3d_threejs(
     lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords,
     eksagerasi=1.1, bmkg_rows_3hari=None, q_kap=1.74,
@@ -526,15 +548,24 @@ def render_kanvas_3d_threejs(
 ):
     """
     Kanvas 3D WebGL berbasis Three.js + OrbitControls:
-    - Badan air sungai berbentuk pita permukaan air (Water Surface Ribbon) yang mengisi palung sungai
-      dan naik-turun ketinggian/lebar genangannya sesuai debit hujan BMKG (bukan tabung/batang).
-    - Pada mode Prediksi BMKG (72 Jam), hujan dan limpasan lereng hanya mengalir saat slot BMKG memiliki
-      curah hujan (> 0 mm/jam). Saat cuaca cerah/kering (0 mm/jam), hujan & limpasan lereng berhenti.
+    - Medan topografi 3D + badan air pita (Water Ribbon) tetap utuh.
+    - Bangunan di koridor 150m diekstrusi menjadi massa bangunan 3D (ExtrudeGeometry)
+      yang mengikuti bentuk poligon atap aslinya.
     """
     ny, nx = z_grid.shape
     z_min = float(np.nanmin(z_grid))
     z_max = float(np.nanmax(z_grid))
     z_range = max(z_max - z_min, 1.0)
+
+    min_lon_g, max_lon_g = float(lon_grid[0, 0]), float(lon_grid[0, -1])
+    min_lat_g, max_lat_g = float(lat_grid[0, 0]), float(lat_grid[-1, 0])
+    span_lon = max(max_lon_g - min_lon_g, 1e-6)
+    span_lat = max(max_lat_g - min_lat_g, 1e-6)
+
+    def lonlat_ke_xz(lon_v, lat_v):
+        xn = -1.0 + 2.0 * ((lon_v - min_lon_g) / span_lon)
+        yn = -1.0 + 2.0 * ((lat_v - min_lat_g) / span_lat)
+        return round(float(xn), 5), round(float(-yn), 5)
 
     x_norm = np.linspace(-1.0, 1.0, nx)
     y_norm = np.linspace(-1.0, 1.0, ny)
@@ -604,20 +635,33 @@ def render_kanvas_3d_threejs(
         px = np.clip(px + vx[iy, ix] * spd, 2, nx - 3)
         py = np.clip(py + vy[iy, ix] * spd, 2, ny - 3)
 
-    # Titik Rumah Koridor 150m
-    bldg_pts = []
+    # Ekstrusi Bangunan 3D Mengikuti Bentuk Poligon Atap Asli
+    bldg_polys_3d = []
     if df_bldg is not None and not df_bldg.empty:
         for _, rb in df_bldg.iterrows():
             ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - rb["Longitude"])), 0, nx - 1))
             iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - rb["Latitude"])), 0, ny - 1))
+            ground_y = round(float(z_vis[iy, ix]), 5)
             w_kat = rb.get("_warna", "BIRU")
-            col_hex = "#ff0000" if w_kat == "MERAH" else ("#ff8800" if w_kat == "ORANYE" else "#38bdf8")
-            bldg_pts.append({
-                "x": round(float(x_mesh[iy, ix]), 4),
-                "y": round(float(z_vis[iy, ix] + 0.008), 4),
-                "z": round(float(-y_mesh[iy, ix]), 4),
-                "color": col_hex
-            })
+            col_hex = "#ef4444" if w_kat == "MERAH" else ("#f97316" if w_kat == "ORANYE" else "#38bdf8")
+            edge_hex = "#991b1b" if w_kat == "MERAH" else ("#9a3412" if w_kat == "ORANYE" else "#0369a1")
+
+            luas_m2 = float(rb.get("Luas Atap (m²)") or 60.0)
+            # Tinggi bangunan proporsional 3.8m - 6.5m diskalakan ke ruang 3D
+            tinggi_bldg_m = min(7.0, max(3.8, 3.5 + (luas_m2 / 120.0) * 2.0))
+            height_3d = round(float((tinggi_bldg_m / z_range) * (0.32 * eksagerasi)), 5)
+            height_3d = max(0.011, min(0.028, height_3d))
+
+            ring_ll = rb.get("_poly_ring") or ekstrak_ring_poligon_atap(None, rb["Longitude"], rb["Latitude"], luas_m2)
+            pts_xz = [lonlat_ke_xz(pt[0], pt[1]) for pt in ring_ll]
+            if len(pts_xz) >= 3:
+                bldg_polys_3d.append({
+                    "pts": pts_xz,
+                    "base_y": ground_y,
+                    "h": height_3d,
+                    "color": col_hex,
+                    "edge": edge_hex
+                })
 
     bmkg_timeline = bmkg_rows_3hari if bmkg_rows_3hari else [
         {"Waktu (WITA)": "Saat Ini", "Cuaca BMKG": "Normal", "Hujan (mm/jam)": intensitas_default, "Debit (m³/s)": debit_default}
@@ -629,7 +673,7 @@ def render_kanvas_3d_threejs(
         "indices": indices,
         "riv_pts": riv_pts,
         "paths": particle_paths.tolist(),
-        "bldgs": bldg_pts,
+        "bldg_polys": bldg_polys_3d,
         "bmkg": bmkg_timeline,
         "q_kap": round(float(q_kap), 2),
         "default_rain": round(float(intensitas_default), 2),
@@ -694,7 +738,7 @@ def render_kanvas_3d_threejs(
           color: #334155;
         }}
         .leg-item {{ display: flex; align-items: center; gap: 6px; margin: 2px 0; }}
-        .dot {{ width: 10px; height: 10px; border-radius: 50%; display: inline-block; }}
+        .dot {{ width: 10px; height: 10px; border-radius: 3px; display: inline-block; }}
         #timeline-bar {{
           position: absolute; bottom: 10px; left: 12px; right: 12px; z-index: 20;
           background: rgba(255, 255, 255, 0.94);
@@ -728,8 +772,8 @@ def render_kanvas_3d_threejs(
           <div class="leg-item"><span class="dot" style="background:#0284c7;"></span> Badan Air Sungai (Normal)</div>
           <div class="leg-item"><span class="dot" style="background:#e11d48;"></span> Badan Air Meluap (&gt; Q_kap)</div>
           <div class="leg-item"><span class="dot" style="background:#39ff14;"></span> Aliran Limpasan Permukaan</div>
-          <div class="leg-item"><span class="dot" style="background:#38bdf8;"></span> Hujan Turun &amp; Rumah Koridor 150m</div>
-          <div class="leg-item"><span class="dot" style="background:#ff0000;"></span> Rumah Terdampak Luapan</div>
+          <div class="leg-item"><span class="dot" style="background:#38bdf8;"></span> Bangunan 3D Koridor 150m (Aman)</div>
+          <div class="leg-item"><span class="dot" style="background:#ef4444;"></span> Bangunan 3D Terdampak Luapan</div>
         </div>
 
         <div id="timeline-bar">
@@ -763,13 +807,13 @@ def render_kanvas_3d_threejs(
         controls.target.set(0, 0.08, 0);
         controls.update();
 
-        const ambLight = new THREE.AmbientLight(0xffffff, 0.85);
+        const ambLight = new THREE.AmbientLight(0xffffff, 0.78);
         scene.add(ambLight);
-        const dirLight = new THREE.DirectionalLight(0xffffff, 0.45);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.55);
         dirLight.position.set(1.5, 3.0, 2.0);
         scene.add(dirLight);
 
-        // 1. Medan Topografi 3D + Citra Satelit
+        // 1. Medan Topografi 3D + Citra Satelit (Tetap Utuh)
         const terrainGeo = new THREE.BufferGeometry();
         terrainGeo.setAttribute('position', new THREE.Float32BufferAttribute(DATA.verts, 3));
         terrainGeo.setAttribute('color', new THREE.Float32BufferAttribute(DATA.colors, 3));
@@ -783,7 +827,7 @@ def render_kanvas_3d_threejs(
         const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
         scene.add(terrainMesh);
 
-        // 2. Permukaan Badan Air Sungai Pipih (Water Ribbon Mesh mengikuti lembah sungai)
+        // 2. Permukaan Badan Air Sungai Pipih (Water Ribbon Mesh)
         const rawVectors = DATA.riv_pts.map(p => new THREE.Vector3(p[0], p[1], p[2]));
         const rivCurve = new THREE.CatmullRomCurve3(rawVectors);
         const nSeg = 260;
@@ -880,7 +924,6 @@ def render_kanvas_3d_threejs(
         const traceLines = new THREE.LineSegments(traceGeo, traceMat);
         scene.add(traceLines);
 
-        // Partikel limpasan lereng
         const partPositions = new Float32Array(nPart * 3);
         const partOffsets = new Float32Array(nPart);
         for (let i = 0; i < nPart; i++) {{
@@ -895,7 +938,7 @@ def render_kanvas_3d_threejs(
         const partPoints = new THREE.Points(partGeo, partMat);
         scene.add(partPoints);
 
-        // Partikel aliran dasar di dalam alur sungai (baseflow)
+        // Partikel aliran dasar di dalam alur sungai
         const nRivPart = 85;
         const rivPartPos = new Float32Array(nRivPart * 3);
         const rivPartOffsets = new Float32Array(nRivPart);
@@ -929,18 +972,45 @@ def render_kanvas_3d_threejs(
         );
         scene.add(rainLines);
 
-        // 5. Titik Rumah Koridor 150m
-        DATA.bldgs.forEach(b => {{
-          const m = new THREE.Mesh(
-            new THREE.SphereGeometry(b.color === '#ff0000' ? 0.012 : 0.0085, 10, 10),
-            new THREE.MeshBasicMaterial({{ color: b.color }})
+        // 5. Bangunan 3D Mengikuti Bentuk Poligon Atap Asli (ExtrudeGeometry)
+        const bldgGroup = new THREE.Group();
+        DATA.bldg_polys.forEach(b => {{
+          if (!b.pts || b.pts.length < 3) return;
+          const shape = new THREE.Shape();
+          // Di bidang 2D Shape (X, Y), setelah rotateX(-PI/2):
+          // shape.x -> world X, shape.y -> world -Z
+          shape.moveTo(b.pts[0][0], -b.pts[0][1]);
+          for (let i = 1; i < b.pts.length; i++) {{
+            shape.lineTo(b.pts[i][0], -b.pts[i][1]);
+          }}
+          shape.closePath();
+
+          const extrudeGeo = new THREE.ExtrudeGeometry(shape, {{
+            depth: b.h,
+            bevelEnabled: false
+          }});
+          extrudeGeo.rotateX(-Math.PI / 2);
+
+          const matBldg = new THREE.MeshLambertMaterial({{
+            color: b.color
+          }});
+          const meshBldg = new THREE.Mesh(extrudeGeo, matBldg);
+          meshBldg.position.y = b.base_y - 0.0015;
+          bldgGroup.add(meshBldg);
+
+          // Garis tepi atap & dinding agar bentuk bangunan 3D tajam
+          const edges = new THREE.EdgesGeometry(extrudeGeo);
+          const lineEdges = new THREE.LineSegments(
+            edges,
+            new THREE.LineBasicMaterial({{ color: b.edge }})
           );
-          m.position.set(b.x, b.y, b.z);
-          scene.add(m);
+          lineEdges.position.y = b.base_y - 0.0015;
+          bldgGroup.add(lineEdges);
         }});
+        scene.add(bldgGroup);
 
         // Kontrol State Simulasi
-        let simMode = 'loop'; // 'loop' | 'bmkg'
+        let simMode = 'loop';
         let isPaused = false;
         let bmkgIdx = 0;
         let bmkgTimer = 0;
@@ -1048,20 +1118,17 @@ def render_kanvas_3d_threejs(
           }} else {{
             const slot0 = DATA.bmkg[bmkgIdx] || {{}};
             sliderLabel.innerText = `${{slot0['Waktu (WITA)'] || 'Slot #1'}}`;
-            // Pada mode loop kontinu, pastikan ada aliran uji minimal agar animasi terlihat hidup
             curRain = Math.max(DATA.default_rain, 12.0);
             curDebit = Math.max(DATA.default_q, 0.85);
           }}
 
           updateHUDandRiver(curRain, curDebit, curTime, curCuaca);
 
-          // Sembunyikan limpasan lereng jika hujan = 0 mm/jam pada mode Prediksi BMKG
           const adaHujan = curRain > 0.1;
           partPoints.visible = adaHujan;
           traceLines.visible = adaHujan;
 
           if (!isPaused) {{
-            // 1. Aliran dasar di dalam sungai (selalu mengalir pelan dari hulu ke hilir)
             baseflowClock = (baseflowClock + dt * (0.04 + Math.min(curDebit, 10) * 0.012)) % 1.0;
             const rivArr = rivPartGeo.attributes.position.array;
             for (let k = 0; k < nRivPart; k++) {{
@@ -1074,7 +1141,6 @@ def render_kanvas_3d_threejs(
             }}
             rivPartGeo.attributes.position.needsUpdate = true;
 
-            // 2. Limpasan permukaan lereng (hanya bergerak jika curRain > 0.1 mm/jam)
             if (adaHujan) {{
               flowClock += dt * (6.5 + Math.min(curRain, 50) * 0.22);
               const posArr = partGeo.attributes.position.array;
@@ -1091,7 +1157,6 @@ def render_kanvas_3d_threejs(
               partGeo.attributes.position.needsUpdate = true;
             }}
 
-            // 3. Rintik hujan jatuh dari langit (hanya turun jika curRain > 0.1 mm/jam)
             const rArr = rainGeo.attributes.position.array;
             const activeDrops = !adaHujan ? 0 : Math.min(maxRain, Math.floor(80 + (curRain / 45) * (maxRain - 80)));
             const fallSpeed = 0.65 + Math.min(curRain, 60) * 0.015;
@@ -1132,7 +1197,7 @@ def render_kanvas_3d_threejs(
 
 
 def buat_grafik_penampang_melintang(bentuk, b_w, h_b, h_air_sekarang, h_air_maks):
-    fig, ax = plt.subplots(figsize=(5.5, 4.6))
+    fig, ax = plt.subplots(figsize=(7.5, 3.8))
     fig.patch.set_facecolor("#ffffff")
     ax.set_facecolor("#ffffff")
 
@@ -1287,7 +1352,7 @@ def analisis_lengkap_bws(bentuk_pen, b_w, h_b, n_man, b_des, h_tanggul_add, n_de
     def prep_bldg(feat):
         cent = feat.geometry().centroid(1)
         d_sungai = cent.distance(r_geom_aktif, 1)
-        return feat.set({"jarak_sungai_m": d_sungai, "_cent": cent})
+        return feat.set({"jarak_sungai_m": d_sungai, "_cent": cent, "_roof_geom": feat.geometry()})
 
     bldgs_150 = bldgs_raw.map(prep_bldg).filter(ee.Filter.lte("jarak_sungai_m", RADIUS_SKRINING_M))
     combo_img = raw_hand.addBands(eff_hand).addBands(conn_mask).unmask(0)
@@ -1301,7 +1366,8 @@ def analisis_lengkap_bws(bentuk_pen, b_w, h_b, n_man, b_des, h_tanggul_add, n_de
             "lon": c_xy.get(0),
             "lat": c_xy.get(1),
             "luas_bangunan_m2": feat.get("area_in_meters"),
-            "in_sempadan": in_semp
+            "in_sempadan": in_semp,
+            "roof_geom": feat.get("_roof_geom")
         })
 
     cent_fc = bldgs_150.map(to_cent_feat)
@@ -1333,7 +1399,8 @@ def analisis_lengkap_bws(bentuk_pen, b_w, h_b, n_man, b_des, h_tanggul_add, n_de
                 "lon": c_xy.get(0),
                 "lat": c_xy.get(1),
                 "luas_bangunan_m2": 100.0,
-                "in_sempadan": in_semp
+                "in_sempadan": in_semp,
+                "roof_geom": None
             })
         esa_fc = combo_img.reduceRegions(
             collection=built_vecs.map(to_esa_feat).filter(ee.Filter.lte("jarak_sungai_m", RADIUS_SKRINING_M)),
@@ -1356,17 +1423,22 @@ def analisis_lengkap_bws(bentuk_pen, b_w, h_b, n_man, b_des, h_tanggul_add, n_de
         jarak_m = round(float(p.get("jarak_sungai_m") or 0.0), 1)
         is_conn = float(p.get("conn") or 0.0) > 0.5
         in_s = bool(p.get("in_sempadan"))
+        lat_val = round(float(p.get("lat", 0)), 6)
+        lon_val = round(float(p.get("lon", 0)), 6)
+        luas_val = round(float(p.get("luas_bangunan_m2") or 0.0), 1)
+        poly_ring = ekstrak_ring_poligon_atap(p.get("roof_geom"), lon_val, lat_val, luas_val)
 
         bldg_rows.append({
             "No": idx,
-            "Latitude": round(float(p.get("lat", 0)), 6),
-            "Longitude": round(float(p.get("lon", 0)), 6),
+            "Latitude": lat_val,
+            "Longitude": lon_val,
             "Jarak Sungai (m)": jarak_m,
             "Elevasi HAND (m)": h_elev,
             "Ambang Kontur Efektif (m)": h_eff,
-            "Luas Atap (m²)": round(float(p.get("luas_bangunan_m2") or 0.0), 1),
+            "Luas Atap (m²)": luas_val,
             kolom_sempadan: "YA (Melanggar)" if in_s else "Tidak",
-            "_is_conn": is_conn
+            "_is_conn": is_conn,
+            "_poly_ring": poly_ring
         })
 
     skenario = [
@@ -1468,12 +1540,12 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v17_ribbon_water_and_realistic_bmkg_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v18_layout_swap_3d_extruded_roofs_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
 if gee_aktif:
-    with st.spinner("Memuat model topografi 3D resolusi tinggi, prakiraan BMKG 3 hari & titik rumah koridor 150m..."):
+    with st.spinner("Memuat peta 2D interaktif, medan 3D, bangunan 3D sesuai atap & prakiraan BMKG 3 hari..."):
         bws = analisis_lengkap_bws(
             bentuk_penampang, b_width, h_bank, n_manning,
             b_desain, h_tanggul, n_desain,
@@ -1561,7 +1633,10 @@ if bws is not None:
         bws["df_bldg"]["_warna"] = kode_warna_list
 
 # ==============================================================================
-# 6. TAMPILAN UTAMA (HEADER -> PENAMPANG + METRIK + TABEL BMKG 3 HARI -> MEDAN 3D)
+# 6. TAMPILAN UTAMA:
+#    BARIS 1: PETA 2D INTERAKTIF (KIRI) + METRIK & TABEL BMKG 3 HARI (KANAN)
+#    BARIS 2: KANVAS 3D THREE.JS (MEDAN + SUNGAI + BANGUNAN 3D SESUAI ATAP)
+#    BARIS 3: TAB CROSS SECTION + TABEL KOORDINAT + PROFIL MEMANJANG
 # ==============================================================================
 st.markdown(f"""
 <div style="text-align: center; padding: 6px 0 14px 0;">
@@ -1575,109 +1650,9 @@ st.markdown(f"""
 """, unsafe_allow_html=True)
 
 if gee_aktif and bws is not None:
-    col_cross, col_metrics = st.columns([1.25, 1.0], gap="medium")
+    col_map2d, col_metrics = st.columns([1.25, 1.0], gap="medium")
 
-    with col_cross:
-        fig_cross = buat_grafik_penampang_melintang(
-            bentuk_penampang,
-            b_width,
-            h_bank,
-            tinggi_air_dalam_saluran,
-            h_bank + puncak_muka_air_m
-        )
-        st.pyplot(fig_cross, width="stretch")
-
-    with col_metrics:
-        waktu_tc_str = f"0:{int(bws['tc_min'] // 60):02d}:{int(bws['tc_min'] % 60):02d}"
-        status_badge_color = "#dc2626" if puncak_muka_air_m > 0 else "#0284c7"
-        status_badge_text = f"MELUAP (+{puncak_muka_air_m:.2f} m)" if puncak_muka_air_m > 0 else "AMAN TERTAMPUNG"
-
-        st.markdown(f"""
-        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 16px; color: #0f172a; margin-bottom: 8px;">
-            <div style="font-size: 11px; font-weight: 700; color: #64748b; letter-spacing: 0.6px;">
-                DEBIT PUNCAK TERCATAT (SIMULASI BMKG + GEE)
-            </div>
-            <div style="font-size: 28px; font-weight: 800; color: #0284c7; line-height: 1.15; margin: 2px 0 6px 0;">
-                {q_puncak_simulasi:.2f} m³/dtk
-            </div>
-            <div style="font-size: 11px; font-weight: 700; color: #64748b; letter-spacing: 0.6px;">
-                DEBIT RATA-RATA BERGERAK (72 JAM)
-            </div>
-            <div style="font-size: 22px; font-weight: 800; color: #0d9488; line-height: 1.15;">
-                {q_rata_rata_simulasi:.2f} m³/dtk
-            </div>
-        </div>
-
-        <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 8px 14px; color: #0f172a; font-size: 12.5px; margin-bottom: 8px;">
-            <div style="display:flex; justify-content:space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
-                <span style="color:#64748b; font-weight:600;">WAKTU KONSENTRASI (Tc)</span>
-                <span style="font-weight:700;">{waktu_tc_str} ({bws['tc_min']:.1f} mnt)</span>
-            </div>
-            <div style="display:flex; justify-content:space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
-                <span style="color:#64748b; font-weight:600;">KAPASITAS PALUNG (Q_kap)</span>
-                <span style="font-weight:700;">{bws['Q_kap']:.2f} m³/dtk</span>
-            </div>
-            <div style="display:flex; justify-content:space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
-                <span style="color:#64748b; font-weight:600;">TINGGI MUKA AIR (TIRANTE)</span>
-                <span style="font-weight:700; color:{status_badge_color};">{tinggi_air_dalam_saluran:.2f} m ({status_badge_text})</span>
-            </div>
-            <div style="display:flex; justify-content:space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
-                <span style="color:#64748b; font-weight:600;">TINGGI TEBING MAKSIMUM</span>
-                <span style="font-weight:700;">{h_bank:.2f} m</span>
-            </div>
-            <div style="display:flex; justify-content:space-between; padding: 4px 0;">
-                <span style="color:#64748b; font-weight:600;">RUMAH TERDAMPAK (150M)</span>
-                <span style="font-weight:800; color:{status_badge_color};">{jml_rumah_terdampak} / {bws['jml_total_skrining']} Unit</span>
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
-
-        # TABEL PREDIKSI BMKG 3 HARI KE DEPAN
-        st.markdown(
-            f"<div style='font-size:12px; font-weight:700; color:#94a3b8; margin: 4px 0 4px 0;'>"
-            f"🌦️ PRAKIRAAN CUACA & DEBIT BMKG 3 HARI KE DEPAN (ADM4: {KODE_DESA_BMKG})</div>",
-            unsafe_allow_html=True
-        )
-        if status["nowcast_aktif"]:
-            st.error(f"🚨 **PERINGATAN DINI NOWCAST BMKG:** {status['pesan_nowcast']}")
-        df_bmkg_3d = pd.DataFrame(bmkg_rows_3hari)
-        st.dataframe(df_bmkg_3d, width="stretch", height=225, hide_index=True)
-
-    # BARIS BAWAH: KANVAS 3D THREE.JS (BADAN AIR PIPIH + ROTASI ORBIT 360° + SIMULASI BMKG 72 JAM)
-    try:
-        lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
-            tuple(tuple(c) for c in active_coords),
-            grid_n=180,
-            cache_ver="v17_ribbon_water_and_realistic_bmkg"
-        )
-        render_kanvas_3d_threejs(
-            lon_g, lat_g, z_g, rgb_g,
-            bws["df_bldg"],
-            active_coords,
-            eksagerasi=eksagerasi_z,
-            bmkg_rows_3hari=bmkg_rows_3hari,
-            q_kap=bws["Q_kap"],
-            intensitas_default=intensitas_puncak_bmkg,
-            debit_default=q_puncak_simulasi,
-            h_luap_default=puncak_muka_air_m
-        )
-        st.caption(
-            "🎮 **Kontrol Peta 3D (WebGL 60 FPS):** Tahan klik kiri mouse untuk memutar 360° (*orbit*), klik kanan untuk menggeser (*pan*), "
-            "dan *scroll* roda mouse untuk *zoom*. Badan air sungai ditampilkan sebagai permukaan air 3D yang mengisi lembah sungai "
-            "dan bereaksi langsung terhadap jadwal hujan BMKG 72 jam."
-        )
-    except Exception as err_3d:
-        st.warning(f"Render medan 3D sedang memuat ulang: {err_3d}")
-
-    # TAB PENDUKUNG (PETA 2D EDITABLE & DATA TABEL BWS)
-    st.divider()
-    tab_2d, tab_tabel, tab_profil = st.tabs([
-        "🗺️ Peta 2D Interaktif (Gambar Garis Sungai & Titik Rumah)",
-        "📍 Daftar Koordinat Rumah Koridor 150m & Simulasi Debit",
-        "📈 Profil Memanjang Sungai (Long Section)"
-    ])
-
-    with tab_2d:
+    with col_map2d:
         mid_idx = len(active_coords) // 2
         m = folium.Map(location=[active_coords[mid_idx][1], active_coords[mid_idx][0]], zoom_start=15, tiles=None)
         folium.TileLayer(
@@ -1731,8 +1706,8 @@ if gee_aktif and bws is not None:
         map_output = st_folium(
             m,
             width=None,
-            height=480,
-            key=f"peta_2d_v{st.session_state['draw_version']}_{geom_signature}",
+            height=545,
+            key=f"peta_2d_atas_v{st.session_state['draw_version']}_{geom_signature}",
             returned_objects=["all_drawings", "last_active_drawing"]
         )
         drawn_coords = None
@@ -1748,10 +1723,108 @@ if gee_aktif and bws is not None:
             st.session_state["draw_version"] += 1
             st.rerun()
 
+    with col_metrics:
+        waktu_tc_str = f"0:{int(bws['tc_min'] // 60):02d}:{int(bws['tc_min'] % 60):02d}"
+        status_badge_color = "#dc2626" if puncak_muka_air_m > 0 else "#0284c7"
+        status_badge_text = f"MELUAP (+{puncak_muka_air_m:.2f} m)" if puncak_muka_air_m > 0 else "AMAN TERTAMPUNG"
+
+        st.markdown(f"""
+        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 16px; color: #0f172a; margin-bottom: 8px;">
+            <div style="font-size: 11px; font-weight: 700; color: #64748b; letter-spacing: 0.6px;">
+                DEBIT PUNCAK TERCATAT (SIMULASI BMKG + GEE)
+            </div>
+            <div style="font-size: 28px; font-weight: 800; color: #0284c7; line-height: 1.15; margin: 2px 0 6px 0;">
+                {q_puncak_simulasi:.2f} m³/dtk
+            </div>
+            <div style="font-size: 11px; font-weight: 700; color: #64748b; letter-spacing: 0.6px;">
+                DEBIT RATA-RATA BERGERAK (72 JAM)
+            </div>
+            <div style="font-size: 22px; font-weight: 800; color: #0d9488; line-height: 1.15;">
+                {q_rata_rata_simulasi:.2f} m³/dtk
+            </div>
+        </div>
+
+        <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 8px 14px; color: #0f172a; font-size: 12.5px; margin-bottom: 8px;">
+            <div style="display:flex; justify-content:space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
+                <span style="color:#64748b; font-weight:600;">WAKTU KONSENTRASI (Tc)</span>
+                <span style="font-weight:700;">{waktu_tc_str} ({bws['tc_min']:.1f} mnt)</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
+                <span style="color:#64748b; font-weight:600;">KAPASITAS PALUNG (Q_kap)</span>
+                <span style="font-weight:700;">{bws['Q_kap']:.2f} m³/dtk</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
+                <span style="color:#64748b; font-weight:600;">TINGGI MUKA AIR (TIRANTE)</span>
+                <span style="font-weight:700; color:{status_badge_color};">{tinggi_air_dalam_saluran:.2f} m ({status_badge_text})</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
+                <span style="color:#64748b; font-weight:600;">TINGGI TEBING MAKSIMUM</span>
+                <span style="font-weight:700;">{h_bank:.2f} m</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; padding: 4px 0;">
+                <span style="color:#64748b; font-weight:600;">RUMAH TERDAMPAK (150M)</span>
+                <span style="font-weight:800; color:{status_badge_color};">{jml_rumah_terdampak} / {bws['jml_total_skrining']} Unit</span>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        st.markdown(
+            f"<div style='font-size:12px; font-weight:700; color:#94a3b8; margin: 4px 0 4px 0;'>"
+            f"🌦️ PRAKIRAAN CUACA & DEBIT BMKG 3 HARI KE DEPAN (ADM4: {KODE_DESA_BMKG})</div>",
+            unsafe_allow_html=True
+        )
+        if status["nowcast_aktif"]:
+            st.error(f"🚨 **PERINGATAN DINI NOWCAST BMKG:** {status['pesan_nowcast']}")
+        df_bmkg_3d = pd.DataFrame(bmkg_rows_3hari)
+        st.dataframe(df_bmkg_3d, width="stretch", height=225, hide_index=True)
+
+    # BARIS 2: KANVAS 3D THREE.JS (MEDAN UTUH + SUNGAI + BANGUNAN 3D SESUAI BENTUK ATAP)
+    try:
+        lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
+            tuple(tuple(c) for c in active_coords),
+            grid_n=180,
+            cache_ver="v18_layout_swap_3d_extruded_roofs"
+        )
+        render_kanvas_3d_threejs(
+            lon_g, lat_g, z_g, rgb_g,
+            bws["df_bldg"],
+            active_coords,
+            eksagerasi=eksagerasi_z,
+            bmkg_rows_3hari=bmkg_rows_3hari,
+            q_kap=bws["Q_kap"],
+            intensitas_default=intensitas_puncak_bmkg,
+            debit_default=q_puncak_simulasi,
+            h_luap_default=puncak_muka_air_m
+        )
+        st.caption(
+            "🎮 **Kontrol Peta 3D (WebGL 60 FPS):** Tahan klik kiri mouse untuk memutar 360° (*orbit*), klik kanan untuk menggeser (*pan*), "
+            "dan *scroll* roda mouse untuk *zoom*. Bangunan di koridor 150m diekstrusi menjadi massa 3D sesuai poligon atap aslinya."
+        )
+    except Exception as err_3d:
+        st.warning(f"Render medan 3D sedang memuat ulang: {err_3d}")
+
+    # BARIS 3: TAB CROSS SECTION (DIPINDAH KE BAWAH) + TABEL DATA + PROFIL MEMANJANG
+    st.divider()
+    tab_cross, tab_tabel, tab_profil = st.tabs([
+        "📐 Penampang Melintang Saluran (Cross Section)",
+        "📍 Daftar Koordinat Rumah Koridor 150m & Simulasi Debit",
+        "📈 Profil Memanjang Sungai (Long Section)"
+    ])
+
+    with tab_cross:
+        fig_cross = buat_grafik_penampang_melintang(
+            bentuk_penampang,
+            b_width,
+            h_bank,
+            tinggi_air_dalam_saluran,
+            h_bank + puncak_muka_air_m
+        )
+        st.pyplot(fig_cross, width="stretch")
+
     with tab_tabel:
         st.dataframe(bws["df_sim"], width="stretch", hide_index=True)
         if not bws["df_bldg"].empty:
-            df_tampil = bws["df_bldg"].drop(columns=["_is_conn", "_warna"], errors="ignore")
+            df_tampil = bws["df_bldg"].drop(columns=["_is_conn", "_warna", "_poly_ring"], errors="ignore")
             st.dataframe(df_tampil, width="stretch", hide_index=True)
 
     with tab_profil:
