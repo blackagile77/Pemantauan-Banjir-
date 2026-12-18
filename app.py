@@ -421,6 +421,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
 
                     slots.append({
                         "waktu_dt": dt_obj,
+                        "waktu_iso": dt_obj.strftime("%Y-%m-%dT%H:%M:%S"),
                         "waktu_label": dt_obj.strftime("%d %b %H:%M"),
                         "tp_3jam_mm": tp_3h,
                         "intensitas_mm_jam": intensitas_jam,
@@ -457,7 +458,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=180, cache_ver="v18_layout_swap_3d_extruded_roofs"):
+def ambil_model_medan_3d(coords_tuple, grid_n=180, cache_ver="v19_white_bldgs_narrow_river_realtime_bmkg"):
     coords = list(coords_tuple)
     lons = [c[0] for c in coords]
     lats = [c[1] for c in coords]
@@ -520,7 +521,6 @@ def ambil_model_medan_3d(coords_tuple, grid_n=180, cache_ver="v18_layout_swap_3d
 
 
 def ekstrak_ring_poligon_atap(geom_dict, lon_c, lat_c, luas_m2):
-    """Mengekstrak ring koordinat [lon, lat] asli atap bangunan, atau fallback persegi sesuai luas."""
     if isinstance(geom_dict, dict):
         gtype = geom_dict.get("type")
         coords = geom_dict.get("coordinates")
@@ -528,7 +528,6 @@ def ekstrak_ring_poligon_atap(geom_dict, lon_c, lat_c, luas_m2):
             return coords[0]
         elif gtype == "MultiPolygon" and coords and coords[0] and len(coords[0][0]) >= 3:
             return coords[0][0]
-    # Fallback jika centroid dari ESA WorldCover tidak punya poligon tapak
     sisi_m = max(6.0, min(18.0, np.sqrt(max(luas_m2, 36.0))))
     dlon = (sisi_m * 0.5) / 111320.0
     dlat = (sisi_m * 0.5) / 110574.0
@@ -544,13 +543,15 @@ def ekstrak_ring_poligon_atap(geom_dict, lon_c, lat_c, luas_m2):
 def render_kanvas_3d_threejs(
     lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords,
     eksagerasi=1.1, bmkg_rows_3hari=None, q_kap=1.74,
-    intensitas_default=0.0, debit_default=0.0, h_luap_default=0.0
+    intensitas_default=0.0, debit_default=0.0, h_luap_default=0.0,
+    initial_slot_idx=0
 ):
     """
     Kanvas 3D WebGL berbasis Three.js + OrbitControls:
-    - Medan topografi 3D + badan air pita (Water Ribbon) tetap utuh.
-    - Bangunan di koridor 150m diekstrusi menjadi massa bangunan 3D (ExtrudeGeometry)
-      yang mengikuti bentuk poligon atap aslinya.
+    - Bangunan 3D berwarna putih (#ffffff) mengikuti bentuk poligon atap asli.
+    - Lebar pita sungai proporsional ramping agar tidak menabrak bangunan di bantaran.
+    - Mode Prediksi BMKG terkunci pada jam sekarang (WITA) dan berganti otomatis mengikuti waktu nyata
+      atau ketika pengguna menggeser slider jadwal di bagian bawah.
     """
     ny, nx = z_grid.shape
     z_min = float(np.nanmin(z_grid))
@@ -599,7 +600,7 @@ def render_kanvas_3d_threejs(
         riv_iy_list.append(iy)
         riv_pts.append([
             round(float(x_mesh[iy, ix]), 4),
-            round(float(z_vis[iy, ix] + 0.0022), 4),
+            round(float(z_vis[iy, ix] + 0.0018), 4),
             round(float(-y_mesh[iy, ix]), 4)
         ])
 
@@ -635,7 +636,7 @@ def render_kanvas_3d_threejs(
         px = np.clip(px + vx[iy, ix] * spd, 2, nx - 3)
         py = np.clip(py + vy[iy, ix] * spd, 2, ny - 3)
 
-    # Ekstrusi Bangunan 3D Mengikuti Bentuk Poligon Atap Asli
+    # Ekstrusi Bangunan 3D Putih Bersih Mengikuti Poligon Atap Asli
     bldg_polys_3d = []
     if df_bldg is not None and not df_bldg.empty:
         for _, rb in df_bldg.iterrows():
@@ -643,11 +644,11 @@ def render_kanvas_3d_threejs(
             iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - rb["Latitude"])), 0, ny - 1))
             ground_y = round(float(z_vis[iy, ix]), 5)
             w_kat = rb.get("_warna", "BIRU")
-            col_hex = "#ef4444" if w_kat == "MERAH" else ("#f97316" if w_kat == "ORANYE" else "#38bdf8")
-            edge_hex = "#991b1b" if w_kat == "MERAH" else ("#9a3412" if w_kat == "ORANYE" else "#0369a1")
+            # Bangunan aman berwarna putih bersih (#ffffff), terdampak berwarna oranye/merah
+            col_hex = "#ef4444" if w_kat == "MERAH" else ("#f97316" if w_kat == "ORANYE" else "#ffffff")
+            edge_hex = "#991b1b" if w_kat == "MERAH" else ("#9a3412" if w_kat == "ORANYE" else "#334155")
 
             luas_m2 = float(rb.get("Luas Atap (m²)") or 60.0)
-            # Tinggi bangunan proporsional 3.8m - 6.5m diskalakan ke ruang 3D
             tinggi_bldg_m = min(7.0, max(3.8, 3.5 + (luas_m2 / 120.0) * 2.0))
             height_3d = round(float((tinggi_bldg_m / z_range) * (0.32 * eksagerasi)), 5)
             height_3d = max(0.011, min(0.028, height_3d))
@@ -664,7 +665,7 @@ def render_kanvas_3d_threejs(
                 })
 
     bmkg_timeline = bmkg_rows_3hari if bmkg_rows_3hari else [
-        {"Waktu (WITA)": "Saat Ini", "Cuaca BMKG": "Normal", "Hujan (mm/jam)": intensitas_default, "Debit (m³/s)": debit_default}
+        {"Waktu (WITA)": "Saat Ini", "waktu_iso": "", "Cuaca BMKG": "Normal", "Hujan (mm/jam)": intensitas_default, "Debit (m³/s)": debit_default}
     ]
 
     scene_payload = {
@@ -675,6 +676,7 @@ def render_kanvas_3d_threejs(
         "paths": particle_paths.tolist(),
         "bldg_polys": bldg_polys_3d,
         "bmkg": bmkg_timeline,
+        "initial_slot": int(initial_slot_idx),
         "q_kap": round(float(q_kap), 2),
         "default_rain": round(float(intensitas_default), 2),
         "default_q": round(float(debit_default), 2),
@@ -726,11 +728,11 @@ def render_kanvas_3d_threejs(
           font-size: 12px;
           color: #0f172a;
           box-shadow: 0 2px 6px rgba(0,0,0,0.06);
-          min-width: 260px;
+          min-width: 265px;
         }}
         #legend-box {{
           position: absolute; bottom: 48px; right: 12px; z-index: 20;
-          background: rgba(255, 255, 255, 0.90);
+          background: rgba(255, 255, 255, 0.92);
           border: 1px solid #cbd5e1;
           border-radius: 8px;
           padding: 7px 11px;
@@ -741,7 +743,7 @@ def render_kanvas_3d_threejs(
         .dot {{ width: 10px; height: 10px; border-radius: 3px; display: inline-block; }}
         #timeline-bar {{
           position: absolute; bottom: 10px; left: 12px; right: 12px; z-index: 20;
-          background: rgba(255, 255, 255, 0.94);
+          background: rgba(255, 255, 255, 0.95);
           border: 1px solid #cbd5e1;
           border-radius: 8px;
           padding: 5px 12px;
@@ -756,14 +758,14 @@ def render_kanvas_3d_threejs(
     <body>
       <div id="canvas-wrap">
         <div id="toolbar">
-          <button id="btn-loop" class="btn-sim active">▶ Mulai Simulasi (Loop Tanpa Henti)</button>
-          <button id="btn-bmkg" class="btn-sim">🌦️ Simulasi Prediksi BMKG (72 Jam)</button>
+          <button id="btn-bmkg" class="btn-sim active">🌦️ Simulasi Prediksi BMKG (Jam Sekarang)</button>
+          <button id="btn-loop" class="btn-sim">▶ Simulasi Uji Aliran (Loop Kontinu)</button>
           <button id="btn-pause" class="btn-sim btn-pause">⏸ Jeda</button>
         </div>
 
         <div id="hud-status">
-          <div style="font-weight:800; color:#0284c7; margin-bottom:2px;" id="hud-mode">🔄 MODE: LOOP ALIRAN KONTINU</div>
-          <div id="hud-time">Waktu: Puncak Simulasi</div>
+          <div style="font-weight:800; color:#0284c7; margin-bottom:2px;" id="hud-mode">🌦️ MODE: PREDIKSI BMKG (JAM SEKARANG)</div>
+          <div id="hud-time">Jadwal: Memuat jam sekarang...</div>
           <div id="hud-rain">Hujan: 0.0 mm/jam | Debit: 0.00 m³/dtk</div>
           <div id="hud-stat" style="font-weight:700; margin-top:2px;">Status: AMAN</div>
         </div>
@@ -772,14 +774,14 @@ def render_kanvas_3d_threejs(
           <div class="leg-item"><span class="dot" style="background:#0284c7;"></span> Badan Air Sungai (Normal)</div>
           <div class="leg-item"><span class="dot" style="background:#e11d48;"></span> Badan Air Meluap (&gt; Q_kap)</div>
           <div class="leg-item"><span class="dot" style="background:#39ff14;"></span> Aliran Limpasan Permukaan</div>
-          <div class="leg-item"><span class="dot" style="background:#38bdf8;"></span> Bangunan 3D Koridor 150m (Aman)</div>
+          <div class="leg-item"><span class="dot" style="background:#ffffff; border:1px solid #334155;"></span> Bangunan 3D Koridor 150m (Aman)</div>
           <div class="leg-item"><span class="dot" style="background:#ef4444;"></span> Bangunan 3D Terdampak Luapan</div>
         </div>
 
         <div id="timeline-bar">
           <span style="font-weight:700;">Jadwal BMKG:</span>
           <input type="range" id="bmkg-slider" min="0" max="23" value="0" step="1" />
-          <span id="slider-label" style="font-weight:700; min-width:145px; text-align:right;">Slot #1</span>
+          <span id="slider-label" style="font-weight:700; min-width:165px; text-align:right;">Jam Sekarang</span>
         </div>
       </div>
 
@@ -807,13 +809,13 @@ def render_kanvas_3d_threejs(
         controls.target.set(0, 0.08, 0);
         controls.update();
 
-        const ambLight = new THREE.AmbientLight(0xffffff, 0.78);
+        const ambLight = new THREE.AmbientLight(0xffffff, 0.80);
         scene.add(ambLight);
         const dirLight = new THREE.DirectionalLight(0xffffff, 0.55);
         dirLight.position.set(1.5, 3.0, 2.0);
         scene.add(dirLight);
 
-        // 1. Medan Topografi 3D + Citra Satelit (Tetap Utuh)
+        // 1. Medan Topografi 3D + Citra Satelit
         const terrainGeo = new THREE.BufferGeometry();
         terrainGeo.setAttribute('position', new THREE.Float32BufferAttribute(DATA.verts, 3));
         terrainGeo.setAttribute('color', new THREE.Float32BufferAttribute(DATA.colors, 3));
@@ -827,7 +829,7 @@ def render_kanvas_3d_threejs(
         const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
         scene.add(terrainMesh);
 
-        // 2. Permukaan Badan Air Sungai Pipih (Water Ribbon Mesh)
+        // 2. Permukaan Badan Air Sungai Ramping (Proporsional di dalam alur lembah)
         const rawVectors = DATA.riv_pts.map(p => new THREE.Vector3(p[0], p[1], p[2]));
         const rivCurve = new THREE.CatmullRomCurve3(rawVectors);
         const nSeg = 260;
@@ -854,7 +856,7 @@ def render_kanvas_3d_threejs(
         const ribbonMat = new THREE.MeshBasicMaterial({{
           color: 0x0284c7,
           transparent: true,
-          opacity: 0.88,
+          opacity: 0.90,
           side: THREE.DoubleSide,
           depthWrite: false
         }});
@@ -864,7 +866,7 @@ def render_kanvas_3d_threejs(
         let lastHalfW = -1;
         let lastDepthOff = -1;
         function updateWaterRibbonGeometry(halfWidth, depthOffset) {{
-          if (Math.abs(halfWidth - lastHalfW) < 0.0002 && Math.abs(depthOffset - lastDepthOff) < 0.0002) {{
+          if (Math.abs(halfWidth - lastHalfW) < 0.0001 && Math.abs(depthOffset - lastDepthOff) < 0.0001) {{
             return;
           }}
           lastHalfW = halfWidth;
@@ -889,18 +891,19 @@ def render_kanvas_3d_threejs(
           }}
           ribbonGeo.attributes.position.needsUpdate = true;
         }}
-        updateWaterRibbonGeometry(0.011, 0.0012);
+        // Ukuran awal ramping agar tidak mengenai bangunan di bantaran
+        updateWaterRibbonGeometry(0.0042, 0.0010);
 
         // Penanda Hulu & Hilir
         const huluMesh = new THREE.Mesh(
-          new THREE.SphereGeometry(0.013, 12, 12),
+          new THREE.SphereGeometry(0.011, 12, 12),
           new THREE.MeshBasicMaterial({{ color: 0x0284c7 }})
         );
         huluMesh.position.copy(rawVectors[0]);
         scene.add(huluMesh);
 
         const hilirMesh = new THREE.Mesh(
-          new THREE.SphereGeometry(0.013, 12, 12),
+          new THREE.SphereGeometry(0.011, 12, 12),
           new THREE.MeshBasicMaterial({{ color: 0xdc2626 }})
         );
         hilirMesh.position.copy(rawVectors[rawVectors.length - 1]);
@@ -949,7 +952,7 @@ def render_kanvas_3d_threejs(
         rivPartGeo.setAttribute('position', new THREE.BufferAttribute(rivPartPos, 3));
         const rivPartPoints = new THREE.Points(
           rivPartGeo,
-          new THREE.PointsMaterial({{ color: 0xe0f2fe, size: 0.010 }})
+          new THREE.PointsMaterial({{ color: 0xe0f2fe, size: 0.008 }})
         );
         scene.add(rivPartPoints);
 
@@ -972,13 +975,11 @@ def render_kanvas_3d_threejs(
         );
         scene.add(rainLines);
 
-        // 5. Bangunan 3D Mengikuti Bentuk Poligon Atap Asli (ExtrudeGeometry)
+        // 5. Bangunan 3D Putih Bersih Mengikuti Poligon Atap Asli
         const bldgGroup = new THREE.Group();
         DATA.bldg_polys.forEach(b => {{
           if (!b.pts || b.pts.length < 3) return;
           const shape = new THREE.Shape();
-          // Di bidang 2D Shape (X, Y), setelah rotateX(-PI/2):
-          // shape.x -> world X, shape.y -> world -Z
           shape.moveTo(b.pts[0][0], -b.pts[0][1]);
           for (let i = 1; i < b.pts.length; i++) {{
             shape.lineTo(b.pts[i][0], -b.pts[i][1]);
@@ -998,7 +999,6 @@ def render_kanvas_3d_threejs(
           meshBldg.position.y = b.base_y - 0.0015;
           bldgGroup.add(meshBldg);
 
-          // Garis tepi atap & dinding agar bentuk bangunan 3D tajam
           const edges = new THREE.EdgesGeometry(extrudeGeo);
           const lineEdges = new THREE.LineSegments(
             edges,
@@ -1009,26 +1009,55 @@ def render_kanvas_3d_threejs(
         }});
         scene.add(bldgGroup);
 
-        // Kontrol State Simulasi
-        let simMode = 'loop';
+        // =========================================================================
+        // KONTROL SIMULASI REAL-TIME SESUAI JAM SEKARANG (TIDAK LOMPAT CEPAT)
+        // =========================================================================
+        let simMode = 'bmkg'; // Default langsung mengikuti kondisi BMKG jam sekarang
         let isPaused = false;
-        let bmkgIdx = 0;
-        let bmkgTimer = 0;
+        let userManualSlider = false;
+        let bmkgIdx = Math.min(Math.max(0, DATA.initial_slot), Math.max(0, DATA.bmkg.length - 1));
         let flowClock = 0;
         let baseflowClock = 0;
 
         const slider = document.getElementById('bmkg-slider');
         const sliderLabel = document.getElementById('slider-label');
         slider.max = Math.max(0, DATA.bmkg.length - 1);
+        slider.value = bmkgIdx;
 
-        const btnLoop = document.getElementById('btn-loop');
         const btnBmkg = document.getElementById('btn-bmkg');
+        const btnLoop = document.getElementById('btn-loop');
         const btnPause = document.getElementById('btn-pause');
 
         function setActiveBtn(btn) {{
-          [btnLoop, btnBmkg, btnPause].forEach(b => b.classList.remove('active'));
+          [btnBmkg, btnLoop, btnPause].forEach(b => b.classList.remove('active'));
           btn.classList.add('active');
         }}
+
+        // Fungsi mencari slot BMKG yang paling sesuai dengan jam WITA sekarang secara real-time
+        function getCurrentWitaSlotIndex() {{
+          if (!DATA.bmkg || DATA.bmkg.length === 0) return 0;
+          const nowUtcMs = Date.now();
+          const nowWitaMs = nowUtcMs + (8 * 3600 * 1000);
+          let bestIdx = 0;
+          for (let i = 0; i < DATA.bmkg.length; i++) {{
+            const iso = DATA.bmkg[i].waktu_iso;
+            if (!iso) continue;
+            const slotMs = Date.parse(iso + 'Z');
+            if (!isNaN(slotMs) && slotMs <= nowWitaMs) {{
+              bestIdx = i;
+            }}
+          }}
+          return bestIdx;
+        }}
+
+        btnBmkg.onclick = () => {{
+          simMode = 'bmkg';
+          isPaused = false;
+          userManualSlider = false; // Kembali mengunci ke jam sekarang
+          bmkgIdx = getCurrentWitaSlotIndex();
+          slider.value = bmkgIdx;
+          setActiveBtn(btnBmkg);
+        }};
 
         btnLoop.onclick = () => {{
           simMode = 'loop';
@@ -1036,44 +1065,46 @@ def render_kanvas_3d_threejs(
           setActiveBtn(btnLoop);
         }};
 
-        btnBmkg.onclick = () => {{
-          simMode = 'bmkg';
-          isPaused = false;
-          setActiveBtn(btnBmkg);
-        }};
-
         btnPause.onclick = () => {{
           isPaused = true;
           setActiveBtn(btnPause);
         }};
 
+        // Pengguna bisa menggeser slider ke jam tertentu dan animasi tetap berputar hanya di jam tersebut
         slider.oninput = (e) => {{
           bmkgIdx = parseInt(e.target.value, 10);
+          userManualSlider = true;
           simMode = 'bmkg';
+          isPaused = false;
           setActiveBtn(btnBmkg);
         }};
 
-        function updateHUDandRiver(rainMm, debitQ, timeText, cuacaText) {{
+        function updateHUDandRiver(rainMm, debitQ, timeText, cuacaText, isNowSlot) {{
           const meluap = debitQ > DATA.q_kap;
           const rasioIsi = Math.min(1.0, debitQ / Math.max(DATA.q_kap, 0.1));
 
+          // Lebar sungai ramping agar tetap di dalam palung dan tidak mengenai bangunan
           if (meluap) {{
             ribbonMat.color.setHex(0xe11d48);
-            const extraLuap = Math.min(0.018, (debitQ - DATA.q_kap) * 0.0022);
-            updateWaterRibbonGeometry(0.016 + extraLuap, 0.0045);
+            const extraLuap = Math.min(0.0085, (debitQ - DATA.q_kap) * 0.0011);
+            updateWaterRibbonGeometry(0.0072 + extraLuap, 0.0032);
           }} else if (rainMm > 0.1) {{
             ribbonMat.color.setHex(0x0ea5e9);
-            updateWaterRibbonGeometry(0.011 + rasioIsi * 0.004, 0.0015 + rasioIsi * 0.002);
+            updateWaterRibbonGeometry(0.0046 + rasioIsi * 0.0022, 0.0012 + rasioIsi * 0.0015);
           }} else {{
             ribbonMat.color.setHex(0x0284c7);
-            updateWaterRibbonGeometry(0.0095, 0.0010);
+            updateWaterRibbonGeometry(0.0038, 0.0008);
           }}
 
+          const tagJam = isNowSlot ? ' [JAM SEKARANG]' : ' [PRATINJAU MANUAL]';
           document.getElementById('hud-mode').innerText =
-            simMode === 'bmkg' ? '🌦️ MODE: PREDIKSI HUJAN BMKG (72 JAM)' : '🔄 MODE: LOOP ALIRAN KONTINU';
+            simMode === 'bmkg'
+              ? `🌦️ MODE: PREDIKSI BMKG${{tagJam}}`
+              : '🔄 MODE: SIMULASI UJI ALIRAN KONTINU';
           document.getElementById('hud-time').innerText = `Jadwal: ${{timeText}} (${{cuacaText}})`;
           document.getElementById('hud-rain').innerText =
             `Hujan: ${{rainMm.toFixed(1)}} mm/jam | Debit: ${{debitQ.toFixed(2)}} m³/dtk`;
+
           const statEl = document.getElementById('hud-stat');
           if (meluap) {{
             statEl.innerText = `Status: 🚨 MELUAP (Kapasitas ${{DATA.q_kap}} m³/dtk)`;
@@ -1097,15 +1128,16 @@ def render_kanvas_3d_threejs(
 
           let curRain = DATA.default_rain;
           let curDebit = DATA.default_q;
-          let curTime = 'Puncak 72 Jam';
-          let curCuaca = 'Simulasi Aktif';
+          let curTime = 'Jam Sekarang';
+          let curCuaca = 'Normal';
+          let isNowSlot = !userManualSlider;
 
           if (simMode === 'bmkg' && DATA.bmkg.length > 0) {{
-            if (!isPaused) {{
-              bmkgTimer += dt;
-              if (bmkgTimer >= 1.2) {{
-                bmkgTimer = 0;
-                bmkgIdx = (bmkgIdx + 1) % DATA.bmkg.length;
+            // Jika pengguna tidak menggeser slider manual, otomatis sinkron ke jam WITA real-time
+            if (!userManualSlider) {{
+              const liveIdx = getCurrentWitaSlotIndex();
+              if (liveIdx !== bmkgIdx) {{
+                bmkgIdx = liveIdx;
                 slider.value = bmkgIdx;
               }}
             }}
@@ -1114,21 +1146,23 @@ def render_kanvas_3d_threejs(
             curDebit = parseFloat(slot['Debit (m³/s)'] || 0);
             curTime = slot['Waktu (WITA)'] || `Slot #${{bmkgIdx + 1}}`;
             curCuaca = slot['Cuaca BMKG'] || '-';
-            sliderLabel.innerText = `${{curTime}} (${{curRain.toFixed(1)}} mm)`;
+            sliderLabel.innerText = `${{curTime}} • ${{curRain.toFixed(1)}} mm${{isNowSlot ? ' (Kini)' : ''}}`;
           }} else {{
             const slot0 = DATA.bmkg[bmkgIdx] || {{}};
-            sliderLabel.innerText = `${{slot0['Waktu (WITA)'] || 'Slot #1'}}`;
+            sliderLabel.innerText = `${{slot0['Waktu (WITA)'] || 'Mode Uji'}}`;
             curRain = Math.max(DATA.default_rain, 12.0);
             curDebit = Math.max(DATA.default_q, 0.85);
+            isNowSlot = false;
           }}
 
-          updateHUDandRiver(curRain, curDebit, curTime, curCuaca);
+          updateHUDandRiver(curRain, curDebit, curTime, curCuaca, isNowSlot);
 
           const adaHujan = curRain > 0.1;
           partPoints.visible = adaHujan;
           traceLines.visible = adaHujan;
 
           if (!isPaused) {{
+            // Aliran dasar dalam sungai terus berputar halus pada kondisi jam aktif
             baseflowClock = (baseflowClock + dt * (0.04 + Math.min(curDebit, 10) * 0.012)) % 1.0;
             const rivArr = rivPartGeo.attributes.position.array;
             for (let k = 0; k < nRivPart; k++) {{
@@ -1136,7 +1170,7 @@ def render_kanvas_3d_threejs(
               const segIdx = Math.min(nSeg, Math.floor(u * nSeg));
               const pt = centerPts[segIdx];
               rivArr[k * 3]     = pt.x;
-              rivArr[k * 3 + 1] = pt.y + lastDepthOff + 0.0012;
+              rivArr[k * 3 + 1] = pt.y + lastDepthOff + 0.0010;
               rivArr[k * 3 + 2] = pt.z;
             }}
             rivPartGeo.attributes.position.needsUpdate = true;
@@ -1511,6 +1545,7 @@ if not forecast_list:
     forecast_list = [
         {
             "waktu_dt": base_dt + timedelta(hours=3 * i),
+            "waktu_iso": (base_dt + timedelta(hours=3 * i)).strftime("%Y-%m-%dT%H:%M:%S"),
             "waktu_label": (base_dt + timedelta(hours=3 * i)).strftime("%d %b %H:%M"),
             "tp_3jam_mm": 0.0,
             "intensitas_mm_jam": 0.0,
@@ -1540,12 +1575,12 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v18_layout_swap_3d_extruded_roofs_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v19_white_bldgs_narrow_river_realtime_bmkg_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
 if gee_aktif:
-    with st.spinner("Memuat peta 2D interaktif, medan 3D, bangunan 3D sesuai atap & prakiraan BMKG 3 hari..."):
+    with st.spinner("Memuat peta 2D interaktif, medan 3D, bangunan 3D putih & prakiraan BMKG jam sekarang..."):
         bws = analisis_lengkap_bws(
             bentuk_penampang, b_width, h_bank, n_manning,
             b_desain, h_tanggul, n_desain,
@@ -1563,6 +1598,7 @@ tinggi_air_dalam_saluran = 0.0
 jml_rumah_terdampak = 0
 bmkg_rows_3hari = []
 slots_3hari = []
+initial_slot_idx = 0
 
 if bws is not None:
     tc_menit = max(bws["tc_min"], 10.0)
@@ -1575,7 +1611,9 @@ if bws is not None:
     if not slots_3hari:
         slots_3hari = forecast_list[:24]
 
-    for sl in slots_3hari:
+    for idx_sl, sl in enumerate(slots_3hari):
+        if sl["waktu_dt"] <= status["now_dt"]:
+            initial_slot_idx = idx_sl
         i_jam = sl["intensitas_mm_jam"]
         intensitas_list.append(i_jam)
         q_limp = 0.00278 * bws["c_runoff"] * i_jam * bws["area_ha"]
@@ -1597,6 +1635,7 @@ if bws is not None:
 
         bmkg_rows_3hari.append({
             "Waktu (WITA)": sl["waktu_label"],
+            "waktu_iso": sl.get("waktu_iso", ""),
             "Cuaca BMKG": sl["cuaca"],
             "Hujan (mm/jam)": round(i_jam, 1),
             "Debit (m³/s)": round(q_limp, 2),
@@ -1633,10 +1672,7 @@ if bws is not None:
         bws["df_bldg"]["_warna"] = kode_warna_list
 
 # ==============================================================================
-# 6. TAMPILAN UTAMA:
-#    BARIS 1: PETA 2D INTERAKTIF (KIRI) + METRIK & TABEL BMKG 3 HARI (KANAN)
-#    BARIS 2: KANVAS 3D THREE.JS (MEDAN + SUNGAI + BANGUNAN 3D SESUAI ATAP)
-#    BARIS 3: TAB CROSS SECTION + TABEL KOORDINAT + PROFIL MEMANJANG
+# 6. TAMPILAN UTAMA
 # ==============================================================================
 st.markdown(f"""
 <div style="text-align: center; padding: 6px 0 14px 0;">
@@ -1775,15 +1811,15 @@ if gee_aktif and bws is not None:
         )
         if status["nowcast_aktif"]:
             st.error(f"🚨 **PERINGATAN DINI NOWCAST BMKG:** {status['pesan_nowcast']}")
-        df_bmkg_3d = pd.DataFrame(bmkg_rows_3hari)
-        st.dataframe(df_bmkg_3d, width="stretch", height=225, hide_index=True)
+        df_bmkg_tampil = pd.DataFrame(bmkg_rows_3hari).drop(columns=["waktu_iso"], errors="ignore")
+        st.dataframe(df_bmkg_tampil, width="stretch", height=225, hide_index=True)
 
-    # BARIS 2: KANVAS 3D THREE.JS (MEDAN UTUH + SUNGAI + BANGUNAN 3D SESUAI BENTUK ATAP)
+    # BARIS 2: KANVAS 3D THREE.JS (BANGUNAN 3D PUTIH + SUNGAI RAMPING + REAL-TIME JAM SEKARANG)
     try:
         lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
             tuple(tuple(c) for c in active_coords),
             grid_n=180,
-            cache_ver="v18_layout_swap_3d_extruded_roofs"
+            cache_ver="v19_white_bldgs_narrow_river_realtime_bmkg"
         )
         render_kanvas_3d_threejs(
             lon_g, lat_g, z_g, rgb_g,
@@ -1794,16 +1830,18 @@ if gee_aktif and bws is not None:
             q_kap=bws["Q_kap"],
             intensitas_default=intensitas_puncak_bmkg,
             debit_default=q_puncak_simulasi,
-            h_luap_default=puncak_muka_air_m
+            h_luap_default=puncak_muka_air_m,
+            initial_slot_idx=initial_slot_idx
         )
         st.caption(
             "🎮 **Kontrol Peta 3D (WebGL 60 FPS):** Tahan klik kiri mouse untuk memutar 360° (*orbit*), klik kanan untuk menggeser (*pan*), "
-            "dan *scroll* roda mouse untuk *zoom*. Bangunan di koridor 150m diekstrusi menjadi massa 3D sesuai poligon atap aslinya."
+            "dan *scroll* roda mouse untuk *zoom*. Simulasi BMKG terkunci otomatis pada jam sekarang (WITA) dan berganti mengikuti jam berikutnya; "
+            "geser bilah jadwal di bawah jika ingin melihat simulasi pada jam prediksi lainnya."
         )
     except Exception as err_3d:
         st.warning(f"Render medan 3D sedang memuat ulang: {err_3d}")
 
-    # BARIS 3: TAB CROSS SECTION (DIPINDAH KE BAWAH) + TABEL DATA + PROFIL MEMANJANG
+    # BARIS 3: TAB CROSS SECTION + TABEL KOORDINAT + PROFIL MEMANJANG
     st.divider()
     tab_cross, tab_tabel, tab_profil = st.tabs([
         "📐 Penampang Melintang Saluran (Cross Section)",
