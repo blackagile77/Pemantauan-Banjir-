@@ -458,7 +458,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v13_loop_and_bmkg_timeline"):
+def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v14_orbit_unlocked_bmkg_3d"):
     coords = list(coords_tuple)
     lons = [c[0] for c in coords]
     lats = [c[1] for c in coords]
@@ -525,12 +525,6 @@ def buat_figure_3d_civil_copilot(
     eksagerasi=1.1, bmkg_rows_3hari=None, q_kap=1.74,
     intensitas_default=0.0, debit_default=0.0, h_luap_default=0.0
 ):
-    """
-    Menyediakan 2 mode simulasi terintegrasi dalam satu kanvas 3D (bebas diputar / orbital rotation):
-    1. '▶ Mulai Simulasi (Loop Tanpa Henti)' -> Aliran hujan & limpasan terus bersirkulasi tanpa henti.
-    2. '🌦️ Simulasi Prediksi BMKG (72 Jam)' -> Berjalan kronologis mengikuti seluruh slot 3-jaman
-       prediksi BMKG (3 hari ke depan), mengubah hujan, debit & warna sungai otomatis tiap jam prediksi.
-    """
     ny, nx = z_grid.shape
     z_min = float(np.nanmin(z_grid))
     z_max = float(np.nanmax(z_grid))
@@ -621,7 +615,7 @@ def buat_figure_3d_civil_copilot(
         name="Titik Kontrol"
     )
 
-    # 3. Mesin Partikel Sirkulasi Kontinu (Tidak Pernah Habis/Berhenti Saat Looping)
+    # 3. Mesin Partikel Sirkulasi Kontinu
     z_hydro = gaussian_filter(z_grid, sigma=1.6)
     river_mask = np.zeros((ny, nx), dtype=bool)
     for ix_r, iy_r in zip(riv_ix_list, riv_iy_list):
@@ -635,15 +629,13 @@ def buat_figure_3d_civil_copilot(
     vy /= norm
 
     rng = np.random.default_rng(101)
-    n_particles = 480
-    n_cycle = 48  # Siklus ulang mulus agar loop tanpa jeda
+    n_particles = 450
+    n_cycle = 40
 
     px_init = rng.uniform(6, nx - 7, size=n_particles)
     py_init = rng.uniform(6, ny - 7, size=n_particles)
-    # Fase umur tiap partikel diacak 0..n_cycle-1 agar aliran selalu tampak hidup & menyambung terus
     phase_offset = rng.integers(0, n_cycle, size=n_particles)
 
-    # Pre-komputasi lintasan tiap partikel untuk n_cycle langkah
     path_x = np.zeros((n_cycle, n_particles))
     path_y = np.zeros((n_cycle, n_particles))
     path_z = np.zeros((n_cycle, n_particles))
@@ -658,11 +650,10 @@ def buat_figure_3d_civil_copilot(
         path_z[step_k] = z_vis[iy, ix] + offset_garis
 
         hit = river_mask[iy, ix]
-        spd = np.where(hit, 0.35, 1.35)
+        spd = np.where(hit, 0.35, 1.45)
         px = np.clip(px + vx[iy, ix] * spd, 2, nx - 3)
         py = np.clip(py + vy[iy, ix] * spd, 2, ny - 3)
 
-    # Garis jejak statis alur limpasan
     full_flow_x, full_flow_y, full_flow_z = [], [], []
     for p_i in range(0, n_particles, 2):
         for s_i in range(0, n_cycle, 2):
@@ -701,7 +692,7 @@ def buat_figure_3d_civil_copilot(
     )
 
     # 3B. Tetesan Hujan Jatuh dari Langit
-    max_raindrops = 360
+    max_raindrops = 320
     rx_0 = rng.uniform(-0.95, 0.95, size=max_raindrops)
     ry_0 = rng.uniform(-0.95, 0.95, size=max_raindrops)
     rz_phase = rng.uniform(0.0, 1.0, size=max_raindrops)
@@ -714,7 +705,7 @@ def buat_figure_3d_civil_copilot(
             return [None], [None], [None]
         faktor = min(1.0, max(0.08, intensitas_mm / 40.0))
         n_aktif = int(70 + faktor * (max_raindrops - 70))
-        prog = (rz_phase[:n_aktif] + (t_idx * (0.07 + 0.04 * faktor))) % 1.0
+        prog = (rz_phase[:n_aktif] + (t_idx * (0.08 + 0.04 * faktor))) % 1.0
         z_t = z_tanah_all[:n_aktif]
         rz_step = z_top_langit - prog * (z_top_langit - z_t)
         dz_s = 0.024 + 0.018 * faktor
@@ -792,11 +783,7 @@ def buat_figure_3d_civil_copilot(
             )
         )
 
-    # ==========================================================================
-    # BANGUN 2 SET FRAME:
-    # A. Frames Loop Kontinu ('loop_0' .. 'loop_47') -> Berjalan terus tanpa henti
-    # B. Frames Prediksi BMKG 72 Jam ('bmkg_0' .. 'bmkg_N') -> Mengikuti jadwal BMKG
-    # ==========================================================================
+    # TANPA layout=dict(annotations=...) di dalam go.Frame agar orbital rotation bebas 100%!
     frames = []
     loop_frame_names = []
     for k in range(n_cycle):
@@ -812,17 +799,7 @@ def buat_figure_3d_civil_copilot(
                     go.Scatter3d(x=rx_k, y=ry_k, z=rz_k),
                     go.Scatter3d(line=dict(color=warna_awal, width=lebar_awal))
                 ],
-                traces=[particle_trace_idx, rain_trace_idx, river_trace_idx],
-                layout=dict(
-                    annotations=[
-                        dict(
-                            text=f"🔄 SIMULASI ALIRAN KONTINU | Hujan: {intensitas_default:.1f} mm/jam | Debit: {debit_default:.2f} m³/dtk",
-                            x=0.5, y=0.98, xref="paper", yref="paper",
-                            showarrow=False, font=dict(size=12, color="#0f172a"),
-                            bgcolor="rgba(255,255,255,0.92)", bordercolor="#16a34a", borderwidth=1, borderpad=5
-                        )
-                    ]
-                )
+                traces=[particle_trace_idx, rain_trace_idx, river_trace_idx]
             )
         )
 
@@ -831,13 +808,11 @@ def buat_figure_3d_civil_copilot(
     slots_jadwal = bmkg_rows_3hari if bmkg_rows_3hari else [
         {"Waktu (WITA)": "Saat Ini", "Cuaca BMKG": "Normal", "Hujan (mm/jam)": intensitas_default, "Debit (m³/s)": debit_default}
     ]
-    # Setiap slot BMKG diputar 2 sub-langkah agar rintik hujan & aliran air terlihat bergerak halus
     step_counter = 0
     for idx_s, row_s in enumerate(slots_jadwal):
         i_slot = float(row_s.get("Hujan (mm/jam)", 0.0))
         q_slot = float(row_s.get("Debit (m³/s)", 0.0))
         w_label = row_s.get("Waktu (WITA)", f"Jam +{idx_s * 3}")
-        c_label = row_s.get("Cuaca BMKG", "-")
         meluap_slot = q_slot > q_kap
         w_sungai_slot = "#ff2a55" if meluap_slot else ("#f59e0b" if i_slot > 0.1 else "#00f5ff")
         l_sungai_slot = min(11.5, 5.2 + (q_slot * 0.6))
@@ -847,7 +822,6 @@ def buat_figure_3d_civil_copilot(
             bmkg_frame_names.append(fname)
             px_b, py_b, pz_b = get_particle_positions(step_counter)
             rx_b, ry_b, rz_b = get_rain_streaks(step_counter, i_slot)
-            status_txt = "🚨 MELUAP" if meluap_slot else ("🌧️ HUJAN TURUN" if i_slot > 0.1 else "☀️ CERAH/BERAWAN")
 
             frames.append(
                 go.Frame(
@@ -857,29 +831,17 @@ def buat_figure_3d_civil_copilot(
                         go.Scatter3d(x=rx_b, y=ry_b, z=rz_b),
                         go.Scatter3d(line=dict(color=w_sungai_slot, width=l_sungai_slot))
                     ],
-                    traces=[particle_trace_idx, rain_trace_idx, river_trace_idx],
-                    layout=dict(
-                        annotations=[
-                            dict(
-                                text=f"🌦️ PREDIKSI BMKG [{w_label}] &bull; {c_label} ({i_slot:.1f} mm/jam) &bull; Debit: {q_slot:.2f} m³/dtk ({status_txt})",
-                                x=0.5, y=0.98, xref="paper", yref="paper",
-                                showarrow=False, font=dict(size=12, color="#0f172a"),
-                                bgcolor="rgba(255,255,255,0.94)",
-                                bordercolor=("#dc2626" if meluap_slot else "#0284c7"),
-                                borderwidth=1.5, borderpad=5
-                            )
-                        ]
-                    )
+                    traces=[particle_trace_idx, rain_trace_idx, river_trace_idx]
                 )
             )
             if sub == 0:
                 slider_steps.append(
                     dict(
-                        label=w_label,
+                        label=f"{w_label} ({i_slot:.1f}mm | {q_slot:.2f}m³/s)",
                         method="animate",
                         args=[
                             [fname],
-                            dict(mode="immediate", frame=dict(duration=250, redraw=True), transition=dict(duration=0))
+                            dict(mode="immediate", frame=dict(duration=300, redraw=False), transition=dict(duration=0))
                         ]
                     )
                 )
@@ -891,17 +853,9 @@ def buat_figure_3d_civil_copilot(
         margin=dict(l=0, r=0, t=0, b=35),
         paper_bgcolor="#ffffff",
         uirevision="pertahankan_kamera",
-        annotations=[
-            dict(
-                text=f"Siap Simulasi | Hujan Puncak 72 Jam: {intensitas_default:.1f} mm/jam | Debit: {debit_default:.2f} m³/dtk",
-                x=0.5, y=0.98, xref="paper", yref="paper",
-                showarrow=False, font=dict(size=12, color="#0f172a"),
-                bgcolor="rgba(255,255,255,0.90)", bordercolor="#cbd5e1", borderwidth=1, borderpad=5
-            )
-        ],
         legend=dict(
             x=0.99,
-            y=0.92,
+            y=0.96,
             xanchor="right",
             yanchor="top",
             bgcolor="rgba(255, 255, 255, 0.88)",
@@ -928,7 +882,7 @@ def buat_figure_3d_civil_copilot(
                 direction="down",
                 showactive=True,
                 x=0.015,
-                y=0.95,
+                y=0.96,
                 xanchor="left",
                 yanchor="top",
                 bgcolor="rgba(255, 255, 255, 0.95)",
@@ -941,7 +895,7 @@ def buat_figure_3d_civil_copilot(
                         args=[
                             loop_frame_names,
                             dict(
-                                frame=dict(duration=180, redraw=True),
+                                frame=dict(duration=280, redraw=False),
                                 transition=dict(duration=0),
                                 fromcurrent=False,
                                 mode="immediate",
@@ -955,7 +909,7 @@ def buat_figure_3d_civil_copilot(
                         args=[
                             bmkg_frame_names,
                             dict(
-                                frame=dict(duration=450, redraw=True),
+                                frame=dict(duration=550, redraw=False),
                                 transition=dict(duration=0),
                                 fromcurrent=False,
                                 mode="immediate",
@@ -985,7 +939,7 @@ def buat_figure_3d_civil_copilot(
                 xanchor="left",
                 currentvalue=dict(
                     font=dict(size=11, color="#0f172a"),
-                    prefix="Jadwal Prediksi BMKG: ",
+                    prefix="Jadwal BMKG: ",
                     visible=True,
                     xanchor="right"
                 ),
@@ -1339,7 +1293,7 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v13_loop_and_bmkg_timeline_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v14_orbit_unlocked_bmkg_3d_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
@@ -1519,7 +1473,7 @@ if gee_aktif and bws is not None:
         lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
             tuple(tuple(c) for c in active_coords),
             grid_n=220,
-            cache_ver="v13_loop_and_bmkg_timeline"
+            cache_ver="v14_orbit_unlocked_bmkg_3d"
         )
         fig_3d = buat_figure_3d_civil_copilot(
             lon_g, lat_g, z_g, rgb_g,
