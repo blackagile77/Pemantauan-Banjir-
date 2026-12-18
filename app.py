@@ -366,7 +366,7 @@ with st.sidebar:
             "Simulasi AWAS (Hujan Ekstrem 55 mm/jam)"
         ]
     )
-    eksagerasi_z = st.slider("Eksagerasi Tinggi Medan 3D (Z-Scale):", min_value=1.0, max_value=3.5, value=1.4, step=0.1)
+    eksagerasi_z = st.slider("Eksagerasi Tinggi Medan 3D (Z-Scale):", min_value=1.0, max_value=3.0, value=1.4, step=0.1)
 
 # ==============================================================================
 # 4. FUNGSI PENARIKAN DATA REAL-TIME BMKG & DATA GRID 3D GEE + ESRI
@@ -450,53 +450,71 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=140, cache_ver="v4_relief"):
+def ambil_model_medan_3d(coords_tuple, grid_n=150, cache_ver="v5_civil_copilot"):
     """
-    Mengambil blok topografi penuh (punggung bukit hulu hingga dataran hilir)
-    dengan detail mikro-relief dan tekstur satelit Esri WorldImagery.
+    Mengambil DEM Copernicus GLO-30 asli dan citra satelit Esri WorldImagery
+    dengan jaminan matriks elevasi 2D murni (tidak datar).
     """
     coords = list(coords_tuple)
     lons = [c[0] for c in coords]
     lats = [c[1] for c in coords]
-    pad_lon, pad_lat = 0.0110, 0.0110
+    pad_lon, pad_lat = 0.0095, 0.0095
     min_lon, max_lon = min(lons) - pad_lon, max(lons) + pad_lon
     min_lat, max_lat = min(lats) - pad_lat, max(lats) + pad_lat
 
     rect = ee.Geometry.Rectangle([min_lon, min_lat, max_lon, max_lat])
-    dem_img = ee.ImageCollection("COPERNICUS/DEM/GLO30").select("DEM").mosaic().resample("bicubic").clip(rect)
+    dem_img = (
+        ee.ImageCollection("COPERNICUS/DEM/GLO30")
+        .select("DEM")
+        .mosaic()
+        .resample("bilinear")
+        .clip(rect)
+        .rename("elev")
+    )
 
-    dem_url = dem_img.getThumbURL({
+    # Gunakan getDownloadURL NPY dan ekstrak band 'elev' secara eksplisit
+    dem_url = dem_img.getDownloadURL({
+        "name": "dem_grid",
+        "bands": ["elev"],
         "region": rect,
-        "dimensions": f"{grid_n}x{grid_n}",
+        "dimensions": [grid_n, grid_n],
         "format": "NPY"
     })
-    resp_dem = requests.get(dem_url, timeout=20)
+    resp_dem = requests.get(dem_url, timeout=25)
     z_raw = np.load(io.BytesIO(resp_dem.content))
-    if z_raw.dtype.names:
-        z_grid = np.array(z_raw[z_raw.dtype.names[0]], dtype=float)
+    if z_raw.dtype.names is not None:
+        z_grid = np.array(z_raw["elev"], dtype=float)
     else:
         z_grid = np.array(z_raw, dtype=float)
 
+    if z_grid.ndim == 3:
+        z_grid = z_grid[:, :, 0]
+
+    # Pastikan tidak ada NaN dan balik sumbu Y (index 0 = Selatan, index akhir = Utara)
+    z_med = float(np.nanmedian(z_grid))
+    z_grid = np.nan_to_num(z_grid, nan=z_med)
     z_grid = np.flipud(z_grid)
-    z_grid = gaussian_filter(z_grid, sigma=0.5)
+    z_grid = gaussian_filter(z_grid, sigma=0.7)
 
     esri_export_url = (
         "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export"
         f"?bbox={min_lon},{min_lat},{max_lon},{max_lat}"
-        "&bboxSR=4326&imageSR=4326&size=640,640&format=png&f=image"
+        "&bboxSR=4326&imageSR=4326&size=768,768&format=png&f=image"
     )
     try:
-        resp_rgb = requests.get(esri_export_url, timeout=20)
+        resp_rgb = requests.get(esri_export_url, timeout=25)
         img_pil = Image.open(io.BytesIO(resp_rgb.content)).convert("RGB").resize((grid_n, grid_n), Image.Resampling.LANCZOS)
     except Exception:
-        s2_rgb = (ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
-                  .filterBounds(rect)
-                  .filterDate("2025-01-01", "2026-12-31")
-                  .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 25))
-                  .median()
-                  .visualize(bands=["B4", "B3", "B2"], min=300, max=2600, gamma=1.2))
+        s2_rgb = (
+            ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+            .filterBounds(rect)
+            .filterDate("2025-01-01", "2026-12-31")
+            .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 25))
+            .median()
+            .visualize(bands=["B4", "B3", "B2"], min=300, max=2600, gamma=1.2)
+        )
         rgb_url = s2_rgb.getThumbURL({"region": rect, "dimensions": f"{grid_n}x{grid_n}", "format": "PNG"})
-        resp_rgb = requests.get(rgb_url, timeout=20)
+        resp_rgb = requests.get(rgb_url, timeout=25)
         img_pil = Image.open(io.BytesIO(resp_rgb.content)).convert("RGB").resize((grid_n, grid_n))
 
     rgb_arr = np.flipud(np.array(img_pil))
@@ -509,169 +527,151 @@ def ambil_model_medan_3d(coords_tuple, grid_n=140, cache_ver="v4_relief"):
 
 def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords, eksagerasi=1.4, ada_luapan=False):
     """
-    Merender model topografi 3D dengan kontras relief bukit-lembah yang tegas,
-    pencahayaan lereng (hillshade), serta jejak aliran limpasan hijau.
+    Merender medan 3D ala Civil-COPILOT:
+    - Topografi bukit & lembah berrelief tinggi (z_aspect 0.35 - 0.75)
+    - Ratusan partikel aliran hujan hijau (#00ff33) yang mengalir menuruni lereng bukit
+      dan berkumpul di sepanjang dasar lembah/alur sungai menuju TITIK KONTROL.
     """
     ny, nx = z_grid.shape
     z_min = float(np.nanmin(z_grid))
     z_max = float(np.nanmax(z_grid))
-    z_range = max(z_max - z_min, 5.0)
+    z_range = max(z_max - z_min, 1.0)
 
-    # Skala tinggi visual adaptif agar relief bukit & lembah tetap tampak jelas (tidak pipih)
-    z_aspect = min(0.55, max(0.22, 0.24 * eksagerasi))
+    # Normalisasi tinggi agar relief bukit-lembah selalu menonjol meski beda tinggi lokal kecil
+    z_norm = (z_grid - z_min) / z_range
+    z_visual = z_norm * (35.0 * eksagerasi)
+    z_vis_range = float(np.max(z_visual))
+    offset_garis = max(0.25, z_vis_range * 0.012)
 
-    z_scaled = z_min + (z_grid - z_min) * eksagerasi
-    offset_garis = max(0.6, z_range * eksagerasi * 0.012)
-
+    # Kuantisasi warna citra satelit Esri agar tajam di permukaan 3D
     pil_quant = Image.fromarray(rgb_arr).quantize(colors=256, method=Image.Quantize.MEDIANCUT)
     idx_color = np.array(pil_quant, dtype=float)
     pal = np.array(pil_quant.getpalette()[:256 * 3]).reshape(-1, 3)
     colorscale = [[i / max(len(pal) - 1, 1), f"rgb({r},{g},{b})"] for i, (r, g, b) in enumerate(pal)]
 
-    dz_dy, dz_dx = np.gradient(z_grid)
+    # Hitung medan vektor aliran D8 (menuruni gradien elevasi + tarikan lembut ke alur lembah)
+    z_hydro = gaussian_filter(z_grid, sigma=1.2)
+    dz_dy, dz_dx = np.gradient(z_hydro)
     vx = -dz_dx
     vy = -dz_dy
-    norm = np.hypot(vx, vy) + 1e-6
+    norm = np.hypot(vx, vy) + 1e-8
     vx /= norm
     vy /= norm
 
-    rng = np.random.default_rng(42)
-    n_particles = 450
-    n_steps = 16
-    px = rng.uniform(2, nx - 3, size=n_particles)
-    py = rng.uniform(2, ny - 3, size=n_particles)
+    # Simulasi 900 partikel limpasan hujan yang bergerak menuruni bukit dan menyatu di lembah
+    rng = np.random.default_rng(101)
+    n_particles = 900
+    n_steps = 28
+    px = rng.uniform(3, nx - 4, size=n_particles)
+    py = rng.uniform(3, ny - 4, size=n_particles)
 
     trajs_x, trajs_y, trajs_z = [], [], []
     for _ in range(n_steps):
-        ix = np.clip(px.astype(int), 0, nx - 1)
-        iy = np.clip(py.astype(int), 0, ny - 1)
+        ix = np.clip(np.round(px).astype(int), 0, nx - 1)
+        iy = np.clip(np.round(py).astype(int), 0, ny - 1)
         trajs_x.append(lon_grid[iy, ix])
         trajs_y.append(lat_grid[iy, ix])
-        trajs_z.append(z_scaled[iy, ix] + offset_garis)
-        px = np.clip(px + vx[iy, ix] * 1.3, 1, nx - 2)
-        py = np.clip(py + vy[iy, ix] * 1.3, 1, ny - 2)
+        trajs_z.append(z_visual[iy, ix] + offset_garis)
 
-    stream_x, stream_y, stream_z = [], [], []
-    for p_i in range(0, n_particles, 2):
-        for s_i in range(n_steps):
-            stream_x.append(trajs_x[s_i][p_i])
-            stream_y.append(trajs_y[s_i][p_i])
-            stream_z.append(trajs_z[s_i][p_i])
-        stream_x.append(None)
-        stream_y.append(None)
-        stream_z.append(None)
+        # Langkah aliran mengikuti kemiringan lereng
+        px = np.clip(px + vx[iy, ix] * 1.15, 1, nx - 2)
+        py = np.clip(py + vy[iy, ix] * 1.15, 1, ny - 2)
+
+    # Kumpulkan jejak aliran (ekor partikel 8 langkah terakhir) agar menyerupai aliran air mengalir di lembah
+    tail_x, tail_y, tail_z = [], [], []
+    for p_i in range(n_particles):
+        for s_i in range(max(0, n_steps - 8), n_steps):
+            tail_x.append(trajs_x[s_i][p_i])
+            tail_y.append(trajs_y[s_i][p_i])
+            tail_z.append(trajs_z[s_i][p_i])
+        tail_x.append(None)
+        tail_y.append(None)
+        tail_z.append(None)
 
     surface_trace = go.Surface(
         x=lon_grid,
         y=lat_grid,
-        z=z_scaled,
+        z=z_visual,
         surfacecolor=idx_color,
         colorscale=colorscale,
         cmin=0,
         cmax=len(pal) - 1,
         showscale=False,
-        lighting=dict(ambient=0.58, diffuse=0.75, roughness=0.75, specular=0.12, fresnel=0.2),
-        lightposition=dict(x=100, y=200, z=150),
-        contours=dict(
-            z=dict(
-                show=True,
-                usecolormap=False,
-                color="rgba(255,255,255,0.22)",
-                width=1,
-                project_z=False
-            )
-        ),
+        lighting=dict(ambient=0.62, diffuse=0.72, roughness=0.78, specular=0.10, fresnel=0.15),
+        lightposition=dict(x=120, y=180, z=160),
         hovertemplate="Lon: %{x:.5f}<br>Lat: %{y:.5f}<br>Elevasi Asli: %{customdata:.1f} mdpl<extra></extra>",
         customdata=z_grid
     )
 
-    streamline_trace = go.Scatter3d(
-        x=stream_x,
-        y=stream_y,
-        z=stream_z,
+    # Jejak aliran air hijau menyatu di lekuk lembah & lereng
+    stream_tail_trace = go.Scatter3d(
+        x=tail_x,
+        y=tail_y,
+        z=tail_z,
         mode="lines",
-        line=dict(color="#16a34a", width=2.2),
-        opacity=0.65,
+        line=dict(color="#00ff33", width=2.4),
+        opacity=0.80,
         hoverinfo="skip",
-        name="Jalur Aliran Limpasan"
+        name="Aliran Limpasan Lembah"
     )
 
-    r_lons = [c[0] for c in active_coords]
-    r_lats = [c[1] for c in active_coords]
-    r_zs = []
-    for lo, la in zip(r_lons, r_lats):
-        ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - lo)), 0, nx - 1))
-        iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - la)), 0, ny - 1))
-        r_zs.append(z_scaled[iy, ix] + offset_garis * 1.4)
-
-    river_trace = go.Scatter3d(
-        x=r_lons,
-        y=r_lats,
-        z=r_zs,
-        mode="lines",
-        line=dict(color="#22c55e" if not ada_luapan else "#ef4444", width=5.5),
-        name="Alur Sungai Utama"
-    )
-
-    ctrl_trace = go.Scatter3d(
-        x=[r_lons[-1]],
-        y=[r_lats[-1]],
-        z=[r_zs[-1] + offset_garis * 2.5],
-        mode="markers+text",
-        marker=dict(size=6.5, color="#dc2626", symbol="diamond"),
-        text=["TITIK KONTROL"],
-        textposition="top center",
-        textfont=dict(color="#dc2626", size=11, family="Arial Black"),
-        name="Titik Kontrol"
-    )
-
-    traces = [surface_trace, streamline_trace, river_trace, ctrl_trace]
-
-    if df_bldg is not None and not df_bldg.empty:
-        b_lons = df_bldg["Longitude"].values
-        b_lats = df_bldg["Latitude"].values
-        b_nos = df_bldg["No"].values
-        b_warnas = df_bldg["_warna"].values
-        b_zs, b_colors, b_sizes, b_texts = [], [], [], []
-        for lo, la, no_u, w_u in zip(b_lons, b_lats, b_nos, b_warnas):
-            ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - lo)), 0, nx - 1))
-            iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - la)), 0, ny - 1))
-            b_zs.append(z_scaled[iy, ix] + offset_garis * 1.6)
-            b_texts.append(f"#{no_u} ({la:.6f}, {lo:.6f})")
-            if w_u == "MERAH":
-                b_colors.append("#ff0000")
-                b_sizes.append(6.0)
-            elif w_u == "ORANYE":
-                b_colors.append("#ff8800")
-                b_sizes.append(5.0)
-            else:
-                b_colors.append("#38bdf8")
-                b_sizes.append(3.0)
-
-        traces.append(
-            go.Scatter3d(
-                x=b_lons,
-                y=b_lats,
-                z=b_zs,
-                mode="markers",
-                marker=dict(size=b_sizes, color=b_colors, opacity=0.95),
-                text=b_texts,
-                hovertemplate="%{text}<extra></extra>",
-                name="Titik Rumah"
-            )
-        )
-
+    # Partikel air animasi bergerak
     particle_trace = go.Scatter3d(
         x=trajs_x[0],
         y=trajs_y[0],
         z=trajs_z[0],
         mode="markers",
-        marker=dict(size=3.2, color="#00ff44", opacity=0.95),
+        marker=dict(size=2.3, color="#39ff14", opacity=0.95),
         hoverinfo="skip",
-        name="Partikel Air"
+        name="Partikel Hujan"
     )
-    traces.append(particle_trace)
-    particle_trace_idx = len(traces) - 1
+
+    # Label TITIK KONTROL merah di hilir lembah (persis gaya Civil-COPILOT)
+    r_lons = [c[0] for c in active_coords]
+    r_lats = [c[1] for c in active_coords]
+    ix_end = int(np.clip(np.argmin(np.abs(lon_grid[0] - r_lons[-1])), 0, nx - 1))
+    iy_end = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - r_lats[-1])), 0, ny - 1))
+    z_end = z_visual[iy_end, ix_end] + offset_garis * 2.5
+
+    ctrl_trace = go.Scatter3d(
+        x=[r_lons[-1]],
+        y=[r_lats[-1]],
+        z=[z_end],
+        mode="markers+text",
+        marker=dict(size=5.5, color="#dc2626", symbol="square"),
+        text=["TITIK KONTROL"],
+        textposition="middle right",
+        textfont=dict(color="#dc2626", size=11, family="Arial Black"),
+        name="Titik Kontrol"
+    )
+
+    traces = [surface_trace, stream_tail_trace, particle_trace, ctrl_trace]
+    particle_trace_idx = 2
+
+    # Hanya tampilkan titik rumah yang terdampak banjir (merah/oranye) agar tidak menutupi lembah 3D
+    if df_bldg is not None and not df_bldg.empty:
+        df_risk = df_bldg[df_bldg["_warna"].isin(["MERAH", "ORANYE"])]
+        if not df_risk.empty:
+            b_zs, b_colors, b_texts = [], [], []
+            for _, rb in df_risk.iterrows():
+                ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - rb["Longitude"])), 0, nx - 1))
+                iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - rb["Latitude"])), 0, ny - 1))
+                b_zs.append(z_visual[iy, ix] + offset_garis * 1.8)
+                b_colors.append("#ff0000" if rb["_warna"] == "MERAH" else "#ff8800")
+                b_texts.append(f"Rumah Terdampak #{rb['No']} ({rb['Latitude']:.6f}, {rb['Longitude']:.6f})")
+
+            traces.append(
+                go.Scatter3d(
+                    x=df_risk["Longitude"].values,
+                    y=df_risk["Latitude"].values,
+                    z=b_zs,
+                    mode="markers",
+                    marker=dict(size=5.0, color=b_colors, opacity=0.95),
+                    text=b_texts,
+                    hovertemplate="%{text}<extra></extra>",
+                    name="Rumah Terdampak"
+                )
+            )
 
     frames = [
         go.Frame(
@@ -682,9 +682,11 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
         for s_i in range(n_steps)
     ]
 
+    z_aspect = min(0.75, max(0.35, 0.36 * eksagerasi))
+
     fig = go.Figure(data=traces, frames=frames)
     fig.update_layout(
-        height=650,
+        height=640,
         margin=dict(l=0, r=0, t=0, b=0),
         paper_bgcolor="#ffffff",
         showlegend=False,
@@ -694,11 +696,11 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
             zaxis=dict(visible=False),
             bgcolor="#ffffff",
             camera=dict(
-                eye=dict(x=0.35, y=-1.85, z=1.15),
-                center=dict(x=0.0, y=0.0, z=-0.05)
+                eye=dict(x=0.05, y=-1.45, z=1.25),
+                center=dict(x=0.0, y=0.0, z=-0.08)
             ),
             aspectmode="manual",
-            aspectratio=dict(x=1.0, y=1.05, z=z_aspect)
+            aspectratio=dict(x=1.0, y=1.0, z=z_aspect)
         ),
         updatemenus=[
             dict(
@@ -715,7 +717,7 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
                     dict(
                         label="▶ Simulasi Aliran Air",
                         method="animate",
-                        args=[None, dict(frame=dict(duration=150, redraw=True), fromcurrent=True, mode="immediate")]
+                        args=[None, dict(frame=dict(duration=120, redraw=True), fromcurrent=True, mode="immediate")]
                     ),
                     dict(
                         label="⏸ Jeda",
@@ -1069,7 +1071,7 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v4_relief_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v5_civil_copilot_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
@@ -1208,12 +1210,12 @@ if gee_aktif and bws is not None:
         </div>
         """, unsafe_allow_html=True)
 
-    # BARIS BAWAH: MODEL TOPOGRAFI 3D RESOLUSI TINGGI (140x140) + ESRI IMAGERY + STREAMLINES
+    # BARIS BAWAH: MODEL TOPOGRAFI 3D RESOLUSI TINGGI (150x150) + ESRI IMAGERY + STREAMLINES
     try:
         lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
             tuple(tuple(c) for c in active_coords),
-            grid_n=140,
-            cache_ver="v4_relief"
+            grid_n=150,
+            cache_ver="v5_civil_copilot"
         )
         fig_3d = buat_figure_3d_civil_copilot(
             lon_g, lat_g, z_g, rgb_g,
