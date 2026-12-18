@@ -93,20 +93,49 @@ KECAMATAN_PANTAU = ["Telaga Biru", "Limboto", "Tilango"]
 FILE_MANUAL_RIVER = "saved_manual_river.json"
 RADIUS_SKRINING_M = 150
 
+# Garis alur sungai manual hasil digitasi user (122 titik dari hulu ke hilir)
 DEFAULT_RIVER_COORDS = [
-    [123.0226, 0.6712],
-    [123.0218, 0.6695],
-    [123.0210, 0.6678],
-    [123.0201, 0.6660],
-    [123.0193, 0.6642],
-    [123.0185, 0.6624],
-    [123.0178, 0.6606],
-    [123.0171, 0.6589],
-    [123.0165, 0.6572],
-    [123.0159, 0.6554],
-    [123.0155, 0.6536],
-    [123.0152, 0.6518],
-    [123.0150, 0.6500]
+    [123.031721, 0.675386], [123.031479, 0.675391], [123.031152, 0.675225],
+    [123.031018, 0.674876], [123.030637, 0.674608], [123.030315, 0.674399],
+    [123.029779, 0.674319], [123.029414, 0.674362], [123.029087, 0.674426],
+    [123.028652, 0.674152], [123.028491, 0.673755], [123.028314, 0.673493],
+    [123.028100, 0.673460], [123.027842, 0.673364], [123.027611, 0.673085],
+    [123.027225, 0.672758], [123.026978, 0.672886], [123.026630, 0.673085],
+    [123.026276, 0.673053], [123.026013, 0.672704], [123.025745, 0.672463],
+    [123.025519, 0.672264], [123.025219, 0.672098], [123.024935, 0.672034],
+    [123.024602, 0.671985], [123.024237, 0.672270], [123.023985, 0.672382],
+    [123.023663, 0.672522], [123.023288, 0.672538], [123.022960, 0.672355],
+    [123.022703, 0.671728], [123.022580, 0.671368], [123.022580, 0.671095],
+    [123.022649, 0.670515], [123.022708, 0.670237], [123.022773, 0.669738],
+    [123.022698, 0.669480], [123.022365, 0.669464], [123.022145, 0.669582],
+    [123.022081, 0.669394], [123.022043, 0.669174], [123.022097, 0.668896],
+    [123.022183, 0.668745], [123.022220, 0.668488], [123.022150, 0.668381],
+    [123.021871, 0.667994], [123.021753, 0.667796], [123.021523, 0.667667],
+    [123.021228, 0.667662], [123.021061, 0.667501], [123.021019, 0.667056],
+    [123.021088, 0.666675], [123.020965, 0.666337], [123.020632, 0.666358],
+    [123.020428, 0.666251], [123.020498, 0.666015], [123.020627, 0.665784],
+    [123.020831, 0.665543], [123.020841, 0.665237], [123.020654, 0.664932],
+    [123.020219, 0.665023], [123.019860, 0.664760], [123.019656, 0.664406],
+    [123.019672, 0.664041], [123.019822, 0.663751], [123.019935, 0.663472],
+    [123.019871, 0.663253], [123.019457, 0.663000], [123.019264, 0.662732],
+    [123.019103, 0.662341], [123.018937, 0.662019], [123.018706, 0.662094],
+    [123.018621, 0.662008], [123.018739, 0.661633], [123.018610, 0.661182],
+    [123.018481, 0.661048], [123.018132, 0.661300], [123.017993, 0.661246],
+    [123.017805, 0.660721], [123.017553, 0.660748], [123.017194, 0.660731],
+    [123.017119, 0.660485], [123.017424, 0.660292], [123.017419, 0.659948],
+    [123.016931, 0.660034], [123.016625, 0.659492], [123.016368, 0.659042],
+    [123.016126, 0.658913], [123.015874, 0.658752], [123.015917, 0.658452],
+    [123.016067, 0.658114], [123.016233, 0.657856], [123.016351, 0.657465],
+    [123.016030, 0.657341], [123.015788, 0.657186], [123.015810, 0.656859],
+    [123.015853, 0.656446], [123.015702, 0.656387], [123.015252, 0.656344],
+    [123.014994, 0.656322], [123.014855, 0.656043], [123.014876, 0.655732],
+    [123.014640, 0.655378], [123.014436, 0.655126], [123.014399, 0.654831],
+    [123.014367, 0.654429], [123.014114, 0.654209], [123.013481, 0.653876],
+    [123.013240, 0.653377], [123.013219, 0.652144], [123.013144, 0.651441],
+    [123.013369, 0.651162], [123.013224, 0.650749], [123.012967, 0.650261],
+    [123.012859, 0.649445], [123.012827, 0.648909], [123.012843, 0.648239],
+    [123.012682, 0.647643], [123.012618, 0.647348], [123.012612, 0.646881],
+    [123.012843, 0.646383], [123.012875, 0.646109]
 ]
 
 def muat_sungai_manual():
@@ -366,7 +395,7 @@ with st.sidebar:
             "Simulasi AWAS (Hujan Ekstrem 55 mm/jam)"
         ]
     )
-    eksagerasi_z = st.slider("Eksagerasi Tinggi Medan 3D (Z-Scale):", min_value=1.0, max_value=3.0, value=1.4, step=0.1)
+    eksagerasi_z = st.slider("Eksagerasi Tinggi Medan 3D (Z-Scale):", min_value=0.8, max_value=3.0, value=1.1, step=0.1)
 
 # ==============================================================================
 # 4. FUNGSI PENARIKAN DATA REAL-TIME BMKG & DATA GRID 3D GEE + ESRI
@@ -450,7 +479,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v7_birdseye_relief"):
+def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v8_custom_river_122pts"):
     """
     Mengambil DEM Copernicus GLO-30 asli via sampleRectangle (matriks elevasi float32 murni)
     dengan pengaman skala dinamis dan citra satelit Esri WorldImagery resolusi tinggi.
@@ -462,7 +491,6 @@ def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v7_birdseye_relief
     min_lon, max_lon = min(lons) - pad_lon, max(lons) + pad_lon
     min_lat, max_lat = min(lats) - pad_lat, max(lats) + pad_lat
 
-    # Hitung skala dinamis agar jumlah piksel sampleRectangle selalu aman (< 30.000 piksel)
     span_x_m = max((max_lon - min_lon) * 111320.0, 300.0)
     span_y_m = max((max_lat - min_lat) * 110574.0, 300.0)
     skala_aman_m = max(30.0, np.sqrt((span_x_m * span_y_m) / 25000.0))
@@ -517,10 +545,10 @@ def ambil_model_medan_3d(coords_tuple, grid_n=220, cache_ver="v7_birdseye_relief
     return lon_grid, lat_grid, z_grid, rgb_arr
 
 
-def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords, eksagerasi=1.4, ada_luapan=False):
+def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords, eksagerasi=1.1, ada_luapan=False):
     """
     Merender model topografi 3D dari sudut pandang miring atas (bird's-eye oblique)
-    dengan rasio tinggi bukit-lembah proporsional dan aliran air hijau berkumpul di dasar lembah.
+    dengan proporsi tinggi bukit-lembah natural dan aliran air hijau berkumpul di dasar lembah.
     """
     ny, nx = z_grid.shape
     z_min = float(np.nanmin(z_grid))
@@ -532,8 +560,8 @@ def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, a
     x_mesh, y_mesh = np.meshgrid(x_norm, y_norm)
 
     z_norm = (z_grid - z_min) / z_range
-    z_vis = z_norm * (0.42 * eksagerasi)
-    offset_garis = 0.008
+    z_vis = z_norm * (0.30 * eksagerasi)
+    offset_garis = 0.006
 
     pil_quant = Image.fromarray(rgb_arr).quantize(colors=256, method=Image.Quantize.MEDIANCUT)
     idx_color = np.array(pil_quant, dtype=float)
@@ -1052,7 +1080,7 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v7_birdseye_relief_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v8_custom_river_122pts_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
@@ -1196,7 +1224,7 @@ if gee_aktif and bws is not None:
         lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
             tuple(tuple(c) for c in active_coords),
             grid_n=220,
-            cache_ver="v7_birdseye_relief"
+            cache_ver="v8_custom_river_122pts"
         )
         fig_3d = buat_figure_3d_civil_copilot(
             lon_g, lat_g, z_g, rgb_g,
@@ -1208,7 +1236,7 @@ if gee_aktif and bws is not None:
         st.plotly_chart(fig_3d, width="stretch", config={"displayModeBar": True})
         st.caption(
             f"🧭 **Rentang Elevasi Topografi GEE:** {np.nanmin(z_g):.1f} mdpl (lembah hilir) s/d {np.nanmax(z_g):.1f} mdpl (punggung bukit) | "
-            "Klik & geser untuk memutar sudut pandang lembah 3D | Gulir (*scroll*) untuk zoom | Tekan **▶ Simulasi Aliran Air**."
+            f"Panjang alur sungai manual: {bws['L_m']:.0f} m (122 titik) | Klik & geser untuk memutar sudut pandang 3D | Tekan **▶ Simulasi Aliran Air**."
         )
     except Exception as err_3d:
         st.warning(f"Render medan 3D sedang memuat ulang: {err_3d}")
