@@ -1,4 +1,6 @@
+import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -15,6 +17,9 @@ import geopandas as gpd
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from PIL import Image
+import plotly.graph_objects as go
+from scipy.ndimage import gaussian_filter
 from shapely.ops import linemerge
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
@@ -24,12 +29,12 @@ from streamlit_folium import st_folium
 # 1. KONFIGURASI HALAMAN & AUTO-REFRESH (SETIAP 5 MENIT)
 # ==============================================================================
 st.set_page_config(
-    page_title="Sistem Pendukung Keputusan Banjir & Sungai - BWS",
+    page_title="Sistem Pemodelan Hidrolika 3D & Peringatan Dini Banjir - BWS",
     page_icon="🌊",
     layout="wide"
 )
 
-st_autorefresh(interval=5 * 60 * 1000, key="refresh_banjir_kps")
+st_autorefresh(interval=5 * 60 * 1000, key="refresh_banjir_3d")
 
 # ==============================================================================
 # 2. AUTENTIKASI GOOGLE EARTH ENGINE (STREAMLIT SECRETS / DEFAULT)
@@ -79,15 +84,15 @@ def add_ee_layer(folium_map, ee_object, vis_params, name, show=True, opacity=1.0
         st.caption(f"Info layer '{name}': {err}")
 
 # ==============================================================================
-# 3. KONFIGURASI LOKUS, KORIDOR SKRINING 150M & PEMODELAN KONEKTIVITAS AIR
+# 3. KONFIGURASI LOKUS, KORIDOR SKRINING 150M & FUNGSI HIDROLIKA
 # ==============================================================================
 LAT_LOKUS = 0.658942
 LON_LOKUS = 123.017057
-KODE_DESA_BMKG = "75.01.10.2010"  # Kode resmi BMKG Desa Dumati, Kec. Telaga Biru
-LABEL_WILAYAH_TAMPILAN = "Koridor Sungai Desa Dumati – Talumelito, Kec. Telaga Biru"
+KODE_DESA_BMKG = "75.01.10.2010"
+LABEL_WILAYAH_TAMPILAN = "DUMATI – TALUMELITO, TELAGA BIRU (GORONTALO)"
 KECAMATAN_PANTAU = ["Telaga Biru", "Limboto", "Tilango"]
 FILE_MANUAL_RIVER = "saved_manual_river.json"
-RADIUS_SKRINING_M = 150  # Koridor skrining 150 meter mengikuti alur sungai aktif
+RADIUS_SKRINING_M = 150
 
 DEFAULT_RIVER_COORDS = [
     [123.0226, 0.6712],
@@ -154,12 +159,25 @@ def parse_teks_koordinat(teks):
                 coords.append([round(x, 6), round(y, 6)])
     return coords if len(coords) >= 2 else None
 
+def hitung_kapasitas_penampang(bentuk, b_w, h_b, n_man, s_slope):
+    """Menghitung kapasitas tampung palung berdasarkan bentuk penampang."""
+    if bentuk == "Gorong-Gorong / Pipa Bulat":
+        D = max(b_w, h_b)
+        A_ch = 0.25 * np.pi * (D ** 2)
+        P_wet = np.pi * D
+    elif bentuk == "Trapesium Alami (Talud 1:1)":
+        m_talud = 1.0
+        A_ch = (b_w + m_talud * h_b) * h_b
+        P_wet = b_w + 2.0 * h_b * np.sqrt(1.0 + m_talud ** 2)
+    else:  # Persegi Beton / Pasangan Batu
+        A_ch = b_w * h_b
+        P_wet = b_w + (2.0 * h_b)
+
+    R_hyd = A_ch / max(P_wet, 0.01)
+    Q_kap = (1.0 / n_man) * A_ch * (R_hyd ** (2.0 / 3.0)) * (s_slope ** 0.5)
+    return Q_kap, A_ch
+
 def hitung_tinggi_luapan_hidraulis(q_luap_m3s, s_slope, lebar_dataran_m=65.0, n_bantaran=0.060):
-    """
-    Menghitung tinggi kenaikan muka air di atas tebing sungai (m) menggunakan
-    persamaan Manning aliran melebar (wide-channel approximation) berbasis
-    debit luapan (Q_luap), kemiringan lembah (S), dan kekasaran bantaran.
-    """
     if q_luap_m3s <= 0.0:
         return 0.0
     s_efektif = max(float(s_slope), 0.0005)
@@ -168,13 +186,7 @@ def hitung_tinggi_luapan_hidraulis(q_luap_m3s, s_slope, lebar_dataran_m=65.0, n_
     return round(float(h_luap), 2)
 
 def hitung_hand_dan_konektivitas_air(dem_img, river_geom, max_dist_m=150):
-    """
-    Menghitung HAND murni berbasis kontur DEM yang dihaluskan (focalMean 15m)
-    dan konektivitas rambatan air berjenjang dari alur sungai ke luar,
-    sehingga titik di depan tidak pernah 'biru sendirian' sementara belakangnya 'oranye'.
-    """
     proj_10m = ee.Projection("EPSG:3857").atScale(10)
-    # Haluskan DEM secara lokal (radius 15m) untuk menghilangkan derau piksel tunggal
     dem_smooth = dem_img.focalMean(radius=15, units="meters").reproject(crs=proj_10m)
 
     corridor = river_geom.buffer(max_dist_m)
@@ -182,7 +194,6 @@ def hitung_hand_dan_konektivitas_air(dem_img, river_geom, max_dist_m=150):
     r_mask = r_fc.reduceToImage(properties=[], reducer=ee.Reducer.countEvery()).reproject(crs=proj_10m).gt(0)
     r_elev = dem_smooth.updateMask(r_mask)
 
-    # Cari elevasi sungai terdekat secara bertahap dari 15m hingga 175m
     nearest_elev = r_elev.reduceNeighborhood(
         reducer=ee.Reducer.mean(),
         kernel=ee.Kernel.circle(radius=15, units="meters"),
@@ -197,11 +208,8 @@ def hitung_hand_dan_konektivitas_air(dem_img, river_geom, max_dist_m=150):
         nearest_elev = nearest_elev.unmask(fill_rad)
 
     nearest_elev = nearest_elev.unmask(dem_smooth).reproject(crs=proj_10m).rename("ref_elev")
-
-    # HAND murni berbasis kontur topografi (m)
     raw_hand = dem_smooth.subtract(nearest_elev).max(0).clip(corridor).rename("hand")
 
-    # Rambatan air kumulatif: setiap kenaikan kontur menghambat air ke piksel di belakangnya
     step_cost = ee.Image.constant(1).add(raw_hand.pow(2).multiply(25)).reproject(crs=proj_10m)
     hydro_cost = step_cost.cumulativeCost(
         source=r_mask,
@@ -209,9 +217,6 @@ def hitung_hand_dan_konektivitas_air(dem_img, river_geom, max_dist_m=150):
     ).clip(corridor)
 
     connected_mask = hydro_cost.lte(max_dist_m * 2.2).unmask(0).rename("conn")
-
-    # Ambang kontur efektif: memperhitungkan penghalang lereng tertinggi yang harus dilewati air
-    # dari sungai menuju titik tersebut (monoton keluar)
     barrier_penalty = hydro_cost.subtract(
         ee.Image.pixelArea().sqrt().reproject(crs=proj_10m)
     ).max(0).divide(450.0)
@@ -221,19 +226,14 @@ def hitung_hand_dan_konektivitas_air(dem_img, river_geom, max_dist_m=150):
 
 if "manual_river_coords" not in st.session_state:
     st.session_state["manual_river_coords"] = muat_sungai_manual()
-
 if "custom_river_coords" not in st.session_state:
     st.session_state["custom_river_coords"] = st.session_state["manual_river_coords"]
-
 if "draw_version" not in st.session_state:
     st.session_state["draw_version"] = 0
-
 if "sumber_alur_radio" not in st.session_state:
     st.session_state["sumber_alur_radio"] = "Gambar Manual di Peta / Default"
-
 if "force_manual_mode" not in st.session_state:
     st.session_state["force_manual_mode"] = False
-
 if "selected_bldg" not in st.session_state:
     st.session_state["selected_bldg"] = None
 
@@ -258,8 +258,11 @@ def baca_shp_sungai_zip(uploaded_zip):
             return coords
     return None
 
+# ==============================================================================
+# SIDEBAR PARAMETER
+# ==============================================================================
 with st.sidebar:
-    st.header("⚙️ Parameter Sungai & Kajian")
+    st.header("⚙️ Parameter Sungai & Simulasi 3D")
 
     if st.session_state.get("force_manual_mode"):
         st.session_state["sumber_alur_radio"] = "Gambar Manual di Peta / Default"
@@ -275,11 +278,10 @@ with st.sidebar:
         st.session_state["custom_river_coords"] = st.session_state["manual_river_coords"]
 
     with st.expander("✍️ Panel Titik Koordinat Sungai (Copy-Paste)", expanded=False):
-        st.caption("Tempel koordinat JSON `[[lon, lat], ...]` atau daftar baris `lon, lat` / `lat, lon` agar garis sungai & koridor 150m langsung berganti:")
         teks_koordinat_input = st.text_area(
             "Koordinat Garis Sungai:",
             value=json.dumps(st.session_state["manual_river_coords"]),
-            height=130,
+            height=120,
             key=f"input_coords_v{st.session_state['draw_version']}"
         )
         if st.button("🚀 Terapkan Koordinat ke Peta", use_container_width=True):
@@ -292,31 +294,22 @@ with st.sidebar:
                 st.session_state["selected_bldg"] = None
                 st.session_state["draw_version"] += 1
                 st.rerun()
-            else:
-                st.error("Format koordinat tidak valid. Minimal masukkan 2 titik pasangan koordinat.")
 
-    uploaded_shp = st.file_uploader(
-        "📂 Unggah SHP Sungai (.zip berisi .shp, .shx, .dbf, .prj):",
-        type=["zip"],
-        help="Kompres file .shp, .shx, .dbf, dan .prj sungai Anda menjadi satu file .zip lalu unggah di sini."
-    )
-    if uploaded_shp is not None:
-        if st.session_state.get("last_uploaded_shp") != uploaded_shp.name:
-            try:
-                shp_coords = baca_shp_sungai_zip(uploaded_shp)
-                if shp_coords and len(shp_coords) >= 2:
-                    st.session_state["manual_river_coords"] = shp_coords
-                    st.session_state["custom_river_coords"] = shp_coords
-                    st.session_state["last_uploaded_shp"] = uploaded_shp.name
-                    st.session_state["force_manual_mode"] = True
-                    simpan_sungai_manual(shp_coords)
-                    st.session_state["selected_bldg"] = None
-                    st.session_state["draw_version"] += 1
-                    st.rerun()
-                else:
-                    st.error("File SHP tidak mengandung geometri garis (LineString) yang valid.")
-            except Exception as err:
-                st.error(f"Gagal membaca file SHP: {err}")
+    uploaded_shp = st.file_uploader("📂 Unggah SHP Sungai (.zip):", type=["zip"])
+    if uploaded_shp is not None and st.session_state.get("last_uploaded_shp") != uploaded_shp.name:
+        try:
+            shp_coords = baca_shp_sungai_zip(uploaded_shp)
+            if shp_coords and len(shp_coords) >= 2:
+                st.session_state["manual_river_coords"] = shp_coords
+                st.session_state["custom_river_coords"] = shp_coords
+                st.session_state["last_uploaded_shp"] = uploaded_shp.name
+                st.session_state["force_manual_mode"] = True
+                simpan_sungai_manual(shp_coords)
+                st.session_state["selected_bldg"] = None
+                st.session_state["draw_version"] += 1
+                st.rerun()
+        except Exception as err:
+            st.error(f"Gagal membaca SHP: {err}")
 
     if st.button("Reset ke Garis Default"):
         if os.path.exists(FILE_MANUAL_RIVER):
@@ -333,18 +326,25 @@ with st.sidebar:
         st.rerun()
 
     st.divider()
-    st.subheader("📐 Dimensi Palung Eksisting")
-    st.caption(f"Koridor Skrining Bangunan: **{RADIUS_SKRINING_M} meter** kiri-kanan mengikuti alur sungai.")
-    b_width = st.number_input("Lebar Dasar Eksisting (m)", min_value=1.0, max_value=50.0, value=4.0, step=0.5)
-    h_bank = st.number_input("Tinggi Tebing Eksisting (m)", min_value=0.5, max_value=10.0, value=1.2, step=0.1)
-    n_manning = st.number_input("Kekasaran Manning Eksisting (n)", min_value=0.015, max_value=0.150, value=0.045, step=0.005, format="%.3f")
+    st.subheader("📐 Penampang Melintang Saluran")
+    bentuk_penampang = st.selectbox(
+        "Bentuk Geometri Penampang:",
+        [
+            "Trapesium Alami (Talud 1:1)",
+            "Persegi Beton / Pasangan Batu",
+            "Gorong-Gorong / Pipa Bulat"
+        ],
+        index=0
+    )
+    b_width = st.number_input("Lebar Dasar / Diameter (m)", min_value=0.6, max_value=50.0, value=4.0, step=0.2)
+    h_bank = st.number_input("Tinggi Tebing / Dinding (m)", min_value=0.5, max_value=10.0, value=1.2, step=0.1)
+    n_manning = st.number_input("Kekasaran Manning (n)", min_value=0.012, max_value=0.150, value=0.045, step=0.005, format="%.3f")
 
     st.divider()
     st.subheader("🏗️ Simulasi Desain Konstruksi BWS")
-    st.caption("Uji kelayakan normalisasi palung & tanggul:")
     b_desain = st.number_input("Lebar Rencana Normalisasi (m)", min_value=1.0, max_value=60.0, value=6.0, step=0.5)
     h_tanggul = st.number_input("Penambahan Tinggi Tanggul (m)", min_value=0.0, max_value=5.0, value=1.0, step=0.2)
-    n_desain = st.number_input("Kekasaran Beton / Pasangan Batu (n)", min_value=0.012, max_value=0.050, value=0.025, step=0.002, format="%.3f")
+    n_desain = st.number_input("Kekasaran Desain Beton (n)", min_value=0.012, max_value=0.050, value=0.025, step=0.002, format="%.3f")
 
     st.divider()
     st.subheader("⚖️ Regulasi Sempadan (Permen PUPR 28/2015)")
@@ -355,31 +355,26 @@ with st.sidebar:
         "3m - Sungai Bertanggul (Kawasan Perkotaan)": 3,
         "5m - Sungai Bertanggul (Luar Kawasan Perkotaan)": 5,
     }
-    label_sempadan_pilihan = st.selectbox(
-        "Kriteria Garis Sempadan:",
-        list(opsi_sempadan.keys()),
-        index=1
-    )
+    label_sempadan_pilihan = st.selectbox("Kriteria Garis Sempadan:", list(opsi_sempadan.keys()), index=1)
     radius_sempadan = opsi_sempadan[label_sempadan_pilihan]
 
     st.divider()
     mode_simulasi = st.selectbox(
-        "Mode Uji Peringatan & Prediksi Waktu:",
+        "Mode Uji Hujan & Simulasi 3D:",
         [
             "Real-Time Otomatis (Prakiraan BMKG 72 Jam)",
-            "Simulasi WASPADA (Prediksi Hujan 25 mm/jam)",
-            "Simulasi AWAS (Prediksi Hujan Ekstrem 55 mm/jam)"
+            "Simulasi WASPADA (Hujan 25 mm/jam)",
+            "Simulasi AWAS (Hujan Ekstrem 55 mm/jam)"
         ]
     )
-    tampilkan_kontur = st.checkbox("Tampilkan Kontur Lembah 2m (Opsional/Berat)", value=False)
-    tampilkan_hidrologi = st.checkbox("Tampilkan Analisis Teknis & Triase Aset", value=True)
+    eksagerasi_z = st.slider("Eksagerasi Tinggi Medan 3D (Z-Scale):", min_value=1.0, max_value=4.0, value=1.8, step=0.2)
 
 # ==============================================================================
-# 4. FUNGSI PENARIKAN DATA REAL-TIME & PRAKIRAAN 72 JAM BMKG
+# 4. FUNGSI PENARIKAN DATA REAL-TIME BMKG & DATA GRID 3D GEE
 # ==============================================================================
 def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "User-Agent": "Mozilla/5.0",
         "Accept": "application/json, application/xml, text/xml, */*",
         "Referer": "https://www.bmkg.go.id/"
     }
@@ -388,14 +383,14 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     hasil = {
         "waktu_cek": now_wita.strftime("%Y-%m-%d %H:%M:%S WITA"),
         "now_dt": now_wita.replace(tzinfo=None),
-        "sumber_data": "BMKG Publik API (Prakiraan 3-Jaman)",
+        "sumber_data": "BMKG Publik API (3-Jaman)",
         "wilayah_terbaca": LABEL_WILAYAH_TAMPILAN,
         "curah_hujan_mm": None,
         "kondisi_cuaca": "-",
         "suhu_c": "-",
         "kelembapan": "-",
         "nowcast_aktif": False,
-        "pesan_nowcast": "Tidak ada peringatan dini ekstrem di DAS ini.",
+        "pesan_nowcast": "Normal",
         "forecast_slots": []
     }
 
@@ -404,7 +399,6 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
         res = requests.get(url_cuaca, headers=headers, timeout=10)
         if res.status_code == 200:
             data = res.json()
-            hasil["wilayah_terbaca"] = LABEL_WILAYAH_TAMPILAN
             hari_list = data.get("data", [{}])[0].get("cuaca", [])
             slots = []
             for hari in hari_list:
@@ -449,36 +443,336 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
                     kec_terdampak = [k for k in daftar_kecamatan if k.lower() in desc.lower()]
                     if kec_terdampak:
                         hasil["nowcast_aktif"] = True
-                        hasil["pesan_nowcast"] = f"[Terdampak: {', '.join(kec_terdampak)}] {desc.strip()}"
+                        hasil["pesan_nowcast"] = f"[{', '.join(kec_terdampak)}] {desc.strip()}"
                         break
     except Exception:
         pass
 
     return hasil
 
-def cek_hujan_roi_gee():
-    if not gee_aktif:
-        return 0.0
-    try:
-        roi_geom = ee.Geometry.Point([LON_LOKUS, LAT_LOKUS]).buffer(1500)
-        now_utc = datetime.now(timezone.utc)
-        start_utc = now_utc - timedelta(hours=24)
-        gsmap = (ee.ImageCollection("JAXA/GPM_L3/GSMaP/v6/operational")
-                 .filterDate(start_utc.strftime("%Y-%m-%dT%H:%M:%S"), now_utc.strftime("%Y-%m-%dT%H:%M:%S"))
-                 .select("hourlyPrecipRate"))
-        if gsmap.size().getInfo() > 0:
-            val = gsmap.sum().reduceRegion(
-                reducer=ee.Reducer.mean(),
-                geometry=roi_geom,
-                scale=1000
-            ).get("hourlyPrecipRate").getInfo()
-            return round(float(val or 0.0), 2)
-    except Exception:
-        pass
-    return 0.0
+@st.cache_data(ttl=3600, show_spinner=False)
+def ambil_model_medan_3d(coords_tuple, grid_n=85):
+    """
+    Mengambil grid elevasi Copernicus DEM & tekstur warna satelit Sentinel-2 RGB
+    untuk dirender menjadi model topografi 3D seperti Civil-COPILOT.
+    """
+    coords = list(coords_tuple)
+    lons = [c[0] for c in coords]
+    lats = [c[1] for c in coords]
+    pad_lon, pad_lat = 0.0045, 0.0045
+    min_lon, max_lon = min(lons) - pad_lon, max(lons) + pad_lon
+    min_lat, max_lat = min(lats) - pad_lat, max(lats) + pad_lat
+
+    rect = ee.Geometry.Rectangle([min_lon, min_lat, max_lon, max_lat])
+    dem_img = ee.ImageCollection("COPERNICUS/DEM/GLO30").select("DEM").mosaic().resample("bicubic").clip(rect)
+
+    # Ambil thumbnail numpy elevasi
+    dem_url = dem_img.getThumbURL({
+        "region": rect,
+        "dimensions": f"{grid_n}x{grid_n}",
+        "format": "NPY"
+    })
+    resp_dem = requests.get(dem_url, timeout=20)
+    z_raw = np.load(io.BytesIO(resp_dem.content))
+    if z_raw.dtype.names:
+        z_grid = np.array(z_raw[z_raw.dtype.names[0]], dtype=float)
+    else:
+        z_grid = np.array(z_raw, dtype=float)
+
+    # Flip sumbu Y agar sesuai orientasi Utara-Selatan pada grid koordinat
+    z_grid = np.flipud(z_grid)
+    z_grid = gaussian_filter(z_grid, sigma=0.8)
+
+    # Ambil tekstur citra satelit True Color Sentinel-2
+    s2_rgb = (ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+              .filterBounds(rect)
+              .filterDate("2025-01-01", "2026-12-31")
+              .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 25))
+              .median()
+              .visualize(bands=["B4", "B3", "B2"], min=300, max=2600, gamma=1.25))
+
+    rgb_url = s2_rgb.getThumbURL({
+        "region": rect,
+        "dimensions": f"{grid_n}x{grid_n}",
+        "format": "PNG"
+    })
+    resp_rgb = requests.get(rgb_url, timeout=20)
+    img_pil = Image.open(io.BytesIO(resp_rgb.content)).convert("RGB").resize((grid_n, grid_n))
+    rgb_arr = np.flipud(np.array(img_pil))
+
+    lon_lin = np.linspace(min_lon, max_lon, grid_n)
+    lat_lin = np.linspace(min_lat, max_lat, grid_n)
+    lon_grid, lat_grid = np.meshgrid(lon_lin, lat_lin)
+
+    return lon_grid, lat_grid, z_grid, rgb_arr
+
+def buat_figure_3d_civil_copilot(lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords, eksagerasi=1.8, ada_luapan=False):
+    """
+    Membangun visualisasi permukaan topografi 3D + tekstur citra satelit +
+    animasi partikel aliran air hijau menuju sungai & titik kontrol hilir.
+    """
+    ny, nx = z_grid.shape
+    z_min = float(np.nanmin(z_grid))
+    z_scaled = z_min + (z_grid - z_min) * eksagerasi
+
+    # Kuantisasi warna RGB menjadi palet 64 warna agar Plotly Surface cepat & tajam
+    rgb_flat = rgb_arr.reshape(-1, 3)
+    pil_quant = Image.fromarray(rgb_arr).quantize(colors=64, method=Image.Quantize.MEDIANCUT)
+    idx_color = np.array(pil_quant, dtype=float)
+    pal = np.array(pil_quant.getpalette()[:64 * 3]).reshape(-1, 3)
+    colorscale = [[i / max(len(pal) - 1, 1), f"rgb({r},{g},{b})"] for i, (r, g, b) in enumerate(pal)]
+
+    # Hitung medan vektor kemiringan lembah (-grad Z) untuk simulasi aliran air
+    dz_dy, dz_dx = np.gradient(z_grid)
+    vx = -dz_dx
+    vy = -dz_dy
+    norm = np.hypot(vx, vy) + 1e-6
+    vx /= norm
+    vy /= norm
+
+    # Bangkitkan partikel tetesan air di lereng lembah dan lacak lintasannya
+    rng = np.random.default_rng(42)
+    n_particles = 260
+    n_steps = 14
+    px = rng.uniform(2, nx - 3, size=n_particles)
+    py = rng.uniform(2, ny - 3, size=n_particles)
+
+    trajs_x, trajs_y, trajs_z = [], [], []
+    for _ in range(n_steps):
+        ix = np.clip(px.astype(int), 0, nx - 1)
+        iy = np.clip(py.astype(int), 0, ny - 1)
+        trajs_x.append(lon_grid[iy, ix])
+        trajs_y.append(lat_grid[iy, ix])
+        trajs_z.append(z_scaled[iy, ix] + 1.8)
+        px = np.clip(px + vx[iy, ix] * 1.4, 1, nx - 2)
+        py = np.clip(py + vy[iy, ix] * 1.4, 1, ny - 2)
+
+    surface_trace = go.Surface(
+        x=lon_grid,
+        y=lat_grid,
+        z=z_scaled,
+        surfacecolor=idx_color,
+        colorscale=colorscale,
+        cmin=0,
+        cmax=len(pal) - 1,
+        showscale=False,
+        lighting=dict(ambient=0.78, diffuse=0.45, roughness=0.85, specular=0.1),
+        hovertemplate="Lon: %{x:.5f}<br>Lat: %{y:.5f}<br>Elevasi: %{customdata:.1f} mdpl<extra></extra>",
+        customdata=z_grid
+    )
+
+    # Garis alur sungai aktif di atas permukaan 3D
+    r_lons = [c[0] for c in active_coords]
+    r_lats = [c[1] for c in active_coords]
+    r_zs = []
+    for lo, la in zip(r_lons, r_lats):
+        ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - lo)), 0, nx - 1))
+        iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - la)), 0, ny - 1))
+        r_zs.append(z_scaled[iy, ix] + 2.2)
+
+    river_trace = go.Scatter3d(
+        x=r_lons,
+        y=r_lats,
+        z=r_zs,
+        mode="lines",
+        line=dict(color="#00f2fe" if not ada_luapan else "#ff4d4d", width=6),
+        name="Alur Sungai Kajian"
+    )
+
+    # Titik Kontrol Hilir (Punto de Control)
+    ctrl_trace = go.Scatter3d(
+        x=[r_lons[-1]],
+        y=[r_lats[-1]],
+        z=[r_zs[-1] + 5.0],
+        mode="markers+text",
+        marker=dict(size=7, color="#ef4444", symbol="diamond"),
+        text=["TITIK KONTROL HILIR"],
+        textposition="top center",
+        textfont=dict(color="#ffffff", size=11, family="Arial Black"),
+        name="Punto de Control"
+    )
+
+    traces = [surface_trace, river_trace, ctrl_trace]
+
+    # Plot titik rumah koridor 150m di atas permukaan 3D
+    if df_bldg is not None and not df_bldg.empty:
+        b_lons = df_bldg["Longitude"].values
+        b_lats = df_bldg["Latitude"].values
+        b_nos = df_bldg["No"].values
+        b_warnas = df_bldg["_warna"].values
+        b_zs, b_colors, b_sizes, b_texts = [], [], [], []
+        for lo, la, no_u, w_u in zip(b_lons, b_lats, b_nos, b_warnas):
+            ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - lo)), 0, nx - 1))
+            iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - la)), 0, ny - 1))
+            b_zs.append(z_scaled[iy, ix] + 2.5)
+            b_texts.append(f"#{no_u} ({la:.6f}, {lo:.6f})")
+            if w_u == "MERAH":
+                b_colors.append("#ff0000")
+                b_sizes.append(6.5)
+            elif w_u == "ORANYE":
+                b_colors.append("#ff8800")
+                b_sizes.append(5.5)
+            else:
+                b_colors.append("#38bdf8")
+                b_sizes.append(3.5)
+
+        bldg_trace = go.Scatter3d(
+            x=b_lons,
+            y=b_lats,
+            z=b_zs,
+            mode="markers",
+            marker=dict(size=b_sizes, color=b_colors, opacity=0.95),
+            text=b_texts,
+            hovertemplate="%{text}<extra></extra>",
+            name="Titik Rumah Koridor 150m"
+        )
+        traces.append(bldg_trace)
+
+    # Trace partikel aliran air hijau menyala (frame 0)
+    particle_trace = go.Scatter3d(
+        x=trajs_x[0],
+        y=trajs_y[0],
+        z=trajs_z[0],
+        mode="markers",
+        marker=dict(size=3.2, color="#22c55e", opacity=0.9),
+        hoverinfo="skip",
+        name="Aliran Limpasan Permukaan"
+    )
+    traces.append(particle_trace)
+    particle_trace_idx = len(traces) - 1
+
+    frames = []
+    for step_i in range(n_steps):
+        frames.append(
+            go.Frame(
+                data=[
+                    go.Scatter3d(
+                        x=trajs_x[step_i],
+                        y=trajs_y[step_i],
+                        z=trajs_z[step_i]
+                    )
+                ],
+                traces=[particle_trace_idx],
+                name=f"f{step_i}"
+            )
+        )
+
+    fig = go.Figure(data=traces, frames=frames)
+    fig.update_layout(
+        height=640,
+        margin=dict(l=0, r=0, t=10, b=0),
+        paper_bgcolor="#0e1117",
+        showlegend=False,
+        scene=dict(
+            xaxis=dict(visible=False),
+            yaxis=dict(visible=False),
+            zaxis=dict(visible=False),
+            bgcolor="#0e1117",
+            camera=dict(
+                eye=dict(x=0.0, y=-1.65, z=1.15),
+                center=dict(x=0.0, y=0.0, z=-0.1)
+            ),
+            aspectmode="manual",
+            aspectratio=dict(x=1.1, y=1.2, z=0.35)
+        ),
+        updatemenus=[
+            dict(
+                type="buttons",
+                showactive=False,
+                x=0.02,
+                y=0.96,
+                xanchor="left",
+                yanchor="top",
+                bgcolor="rgba(15, 23, 42, 0.85)",
+                bordercolor="#22c55e",
+                font=dict(color="#ffffff", size=11),
+                buttons=[
+                    dict(
+                        label="▶ Simulasi Aliran Air",
+                        method="animate",
+                        args=[None, dict(frame=dict(duration=180, redraw=True), fromcurrent=True, mode="immediate")]
+                    ),
+                    dict(
+                        label="⏸ Jeda",
+                        method="animate",
+                        args=[[None], dict(frame=dict(duration=0, redraw=False), mode="immediate")]
+                    )
+                ]
+            )
+        ]
+    )
+    return fig
+
+def buat_grafik_penampang_melintang(bentuk, b_w, h_b, h_air_sekarang, h_air_maks):
+    """
+    Membuat grafik penampang melintang saluran (Sección transversal) lengkap dengan
+    arsiran muka air biru, garis ambang kritis merah putus-putus, dan rata-rata bergerak.
+    """
+    fig, ax = plt.subplots(figsize=(5.5, 4.0))
+    fig.patch.set_facecolor("#ffffff")
+    ax.set_facecolor("#ffffff")
+
+    h_total_plot = max(h_b * 1.25, h_air_maks * 1.15, 1.0)
+    h_air_clip = min(h_air_sekarang, h_total_plot)
+
+    if bentuk == "Gorong-Gorong / Pipa Bulat":
+        R = max(b_w, h_b) / 2.0
+        theta = np.linspace(0, 2 * np.pi, 300)
+        x_circ = R * np.cos(theta)
+        y_circ = R + R * np.sin(theta)
+        ax.plot(x_circ, y_circ, color="#1e293b", linewidth=2.2)
+
+        y_fill = np.linspace(0, min(h_air_sekarang, 2 * R), 150)
+        for yv in y_fill:
+            dx = np.sqrt(max(0.0, R ** 2 - (yv - R) ** 2))
+            ax.plot([-dx, dx], [yv, yv], color="#2b8cbe", linewidth=2.2, alpha=0.85)
+        x_lim = R * 1.35
+        y_lim = 2 * R * 1.12
+    elif bentuk == "Trapesium Alami (Talud 1:1)":
+        m = 1.0
+        x_sal = [-(b_w / 2 + m * h_b), -b_w / 2, b_w / 2, (b_w / 2 + m * h_b)]
+        y_sal = [h_b, 0, 0, h_b]
+        ax.plot(x_sal, y_sal, color="#1e293b", linewidth=2.5, label="Profil Palung Eksisting")
+
+        if h_air_clip > 0:
+            x_air = [-(b_w / 2 + m * h_air_clip), -b_w / 2, b_w / 2, (b_w / 2 + m * h_air_clip)]
+            y_air = [h_air_clip, 0, 0, h_air_clip]
+            ax.fill(x_air, y_air, color="#2b8cbe", alpha=0.88)
+        x_lim = (b_w / 2 + m * h_total_plot) * 1.15
+        y_lim = h_total_plot
+    else:  # Persegi Beton
+        x_sal = [-b_w / 2, -b_w / 2, b_w / 2, b_w / 2]
+        y_sal = [h_b, 0, 0, h_b]
+        ax.plot(x_sal, y_sal, color="#1e293b", linewidth=2.5)
+        if h_air_clip > 0:
+            ax.fill([-b_w / 2, -b_w / 2, b_w / 2, b_w / 2], [h_air_clip, 0, 0, h_air_clip], color="#2b8cbe", alpha=0.88)
+        x_lim = (b_w / 2) * 1.45
+        y_lim = h_total_plot
+
+    # Garis merah putus-putus: Tinggi Kritis / Mercu Tebing (Tirante Máximo)
+    ax.axhline(h_b, color="#dc2626", linestyle="--", linewidth=1.3)
+    ax.text(x_lim * 0.92, h_b + (y_lim * 0.02), f"Tinggi Tebing Kritis: {h_b:.2f} m", color="#dc2626", fontsize=8, ha="right", fontweight="bold")
+
+    # Garis hijau putus-putus: Muka Air Rata-Rata Bergerak
+    h_avg = round(h_air_clip * 0.85, 2)
+    if h_avg > 0:
+        ax.axhline(h_avg, color="#16a34a", linestyle="-.", linewidth=1.1)
+        ax.text(-x_lim * 0.92, h_avg + (y_lim * 0.02), f"Rata-rata: {h_avg:.2f} m", color="#16a34a", fontsize=8, ha="left")
+
+    ax.set_xlim(-x_lim, x_lim)
+    ax.set_ylim(0, y_lim)
+    ax.set_title("Penampang Melintang Saluran (Cross Section)", fontsize=11, fontweight="bold", color="#0f172a", pad=10)
+    ax.set_xlabel("Lebar Saluran (m)", fontsize=8.5, color="#475569")
+    ax.set_ylabel("Tinggi Muka Air (m)", fontsize=8.5, color="#475569")
+    ax.grid(True, linestyle=":", alpha=0.5, color="#cbd5e1")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.tick_params(labelsize=8, colors="#475569")
+    plt.tight_layout()
+    return fig
 
 @st.cache_data(ttl=3600)
-def analisis_lengkap_bws(b_w, h_b, n_man, b_des, h_tanggul_add, n_des, rad_semp, coords_tuple, mode_satelit=False):
+def analisis_lengkap_bws(bentuk_pen, b_w, h_b, n_man, b_des, h_tanggul_add, n_des, rad_semp, coords_tuple, mode_satelit=False):
     coords = list(coords_tuple)
     r_line = ee.Geometry.LineString(coords)
 
@@ -544,20 +838,12 @@ def analisis_lengkap_bws(b_w, h_b, n_man, b_des, h_tanggul_add, n_des, rad_semp,
     S_slope = H_m / L_m
     tc_min = 0.0195 * (L_m ** 0.77) * (S_slope ** -0.385)
 
-    A_ch = b_w * h_b
-    P_wet = b_w + (2 * h_b)
-    R_hyd = A_ch / P_wet
-    Q_kap = (1.0 / n_man) * A_ch * (R_hyd ** (2 / 3)) * (S_slope ** 0.5)
+    Q_kap, _ = hitung_kapasitas_penampang(bentuk_pen, b_w, h_b, n_man, S_slope)
     I_meluap = Q_kap / (0.00278 * c_runoff * area_ha)
 
-    h_total_des = h_b + h_tanggul_add
-    A_des = b_des * h_total_des
-    P_des = b_des + (2 * h_total_des)
-    R_des = A_des / P_des
-    Q_desain = (1.0 / n_des) * A_des * (R_des ** (2 / 3)) * (S_slope ** 0.5)
+    Q_desain, _ = hitung_kapasitas_penampang("Persegi Beton / Pasangan Batu", b_des, h_b + h_tanggul_add, n_des, S_slope)
     I_meluap_des = Q_desain / (0.00278 * c_runoff * area_ha)
 
-    # Koridor skrining 150 meter mengikuti pola garis sungai aktif
     f_corr = r_geom_aktif.buffer(RADIUS_SKRINING_M)
     f_corr_bounds = f_corr.bounds(1)
     raw_hand, eff_hand, conn_mask = hitung_hand_dan_konektivitas_air(dem_c, r_geom_aktif, max_dist_m=RADIUS_SKRINING_M)
@@ -572,7 +858,6 @@ def analisis_lengkap_bws(b_w, h_b, n_man, b_des, h_tanggul_add, n_des, rad_semp,
     luas_gen_m2 = area_img.updateMask(genangan_mask).reduceRegion(ee.Reducer.sum(), f_corr, 10).get("area").getInfo() or 0.0
     luas_sawah_m2 = area_img.updateMask(genangan_mask.And(lulc.eq(40))).reduceRegion(ee.Reducer.sum(), f_corr, 10).get("area").getInfo() or 0.0
     luas_mukim_m2 = area_img.updateMask(genangan_mask.And(lulc.eq(50))).reduceRegion(ee.Reducer.sum(), f_corr, 10).get("area").getInfo() or 0.0
-
     lebar_dataran_banjir_m = max(35.0, min(220.0, luas_gen_m2 / L_m))
 
     bldgs_raw = ee.FeatureCollection("GOOGLE/Research/open-buildings/v3/polygons").filterBounds(f_corr_bounds)
@@ -650,8 +935,6 @@ def analisis_lengkap_bws(b_w, h_b, n_man, b_des, h_tanggul_add, n_des, rad_semp,
         is_conn = float(p.get("conn") or 0.0) > 0.5
         in_s = bool(p.get("in_sempadan"))
 
-        ket_jalur = "Terhubung Kontur" if is_conn else "Terhalang Kontur Tinggi"
-
         bldg_rows.append({
             "No": idx,
             "Latitude": round(float(p.get("lat", 0)), 6),
@@ -659,7 +942,6 @@ def analisis_lengkap_bws(b_w, h_b, n_man, b_des, h_tanggul_add, n_des, rad_semp,
             "Jarak Sungai (m)": jarak_m,
             "Elevasi HAND (m)": h_elev,
             "Ambang Kontur Efektif (m)": h_eff,
-            "Jalur Aliran": ket_jalur,
             "Luas Atap (m²)": round(float(p.get("luas_bangunan_m2") or 0.0), 1),
             kolom_sempadan: "YA (Melanggar)" if in_s else "Tidak",
             "_is_conn": is_conn
@@ -723,14 +1005,11 @@ def analisis_lengkap_bws(b_w, h_b, n_man, b_des, h_tanggul_add, n_des, rad_semp,
     }
 
 # ==============================================================================
-# 5. EKSEKUSI PEMANTAUAN REAL-TIME & KLASIFIKASI DAMPAK PER RUMAH (150M)
+# 5. EKSEKUSI DATA & KALKULASI REAL-TIME
 # ==============================================================================
 status = pantau_bmkg_lokus(KODE_DESA_BMKG, KECAMATAN_PANTAU)
-
 if status["curah_hujan_mm"] is None:
-    status["curah_hujan_mm"] = cek_hujan_roi_gee()
-    status["sumber_data"] = "Satelit JAXA GSMaP (Akumulasi 24 Jam di ROI)"
-    status["kondisi_cuaca"] = "Pemantauan Radar/Satelit"
+    status["curah_hujan_mm"] = 0.0
 
 forecast_list = list(status["forecast_slots"])
 if not forecast_list:
@@ -748,23 +1027,17 @@ if not forecast_list:
         for i in range(8)
     ]
 
-if mode_simulasi == "Simulasi WASPADA (Prediksi Hujan 25 mm/jam)":
+if mode_simulasi == "Simulasi WASPADA (Hujan 25 mm/jam)":
     status["curah_hujan_mm"] = 25.0
-    status["sumber_data"] = "SIMULASI PREDIKSI BMKG (WASPADA)"
     forecast_list[0]["intensitas_mm_jam"] = 25.0
-    forecast_list[0]["tp_3jam_mm"] = 38.0
     forecast_list[0]["cuaca"] = "Hujan Lebat (Simulasi)"
-elif mode_simulasi == "Simulasi AWAS (Prediksi Hujan Ekstrem 55 mm/jam)":
+elif mode_simulasi == "Simulasi AWAS (Hujan Ekstrem 55 mm/jam)":
     status["curah_hujan_mm"] = 55.0
     status["nowcast_aktif"] = True
-    status["pesan_nowcast"] = "Peringatan Dini Hujan Sangat Lebat Disertai Petir"
-    status["sumber_data"] = "SIMULASI PREDIKSI BMKG (AWAS)"
     forecast_list[0]["intensitas_mm_jam"] = 55.0
-    forecast_list[0]["tp_3jam_mm"] = 85.0
     forecast_list[0]["cuaca"] = "Hujan Petir Ekstrem (Simulasi)"
 elif status["nowcast_aktif"]:
     forecast_list[0]["intensitas_mm_jam"] = max(forecast_list[0]["intensitas_mm_jam"], 35.0)
-    forecast_list[0]["cuaca"] = "Nowcast Hujan Lebat BMKG"
 
 is_mode_satelit = (sumber_alur == "Otomatis Lembah Alami (Satelit MERIT Hydro)")
 active_coords = (
@@ -773,542 +1046,253 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v6_{sumber_alur}_{radius_sempadan}_{RADIUS_SKRINING_M}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v3d_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
 if gee_aktif:
-    with st.spinner("Menskrining seluruh rumah dalam koridor 150m & mengevaluasi kontur berjenjang..."):
+    with st.spinner("Memuat model topografi 3D, penampang melintang & skrining rumah koridor 150m..."):
         bws = analisis_lengkap_bws(
-            b_width, h_bank, n_manning,
+            bentuk_penampang, b_width, h_bank, n_manning,
             b_desain, h_tanggul, n_desain,
             radius_sempadan,
             tuple(tuple(c) for c in active_coords),
             mode_satelit=is_mode_satelit
         )
 
-prediksi_slot_rows = []
 slot_meluap_pertama = None
 puncak_muka_air_m = 0.0
-waktu_puncak_banjir = "-"
+q_puncak_simulasi = 0.0
+q_rata_rata_simulasi = 0.0
+tinggi_air_dalam_saluran = 0.0
 jml_rumah_terdampak = 0
 
 if bws is not None:
     tc_menit = max(bws["tc_min"], 10.0)
     tp_menit = 0.6 * tc_menit
+    debit_list = []
 
     for sl in forecast_list:
         i_jam = sl["intensitas_mm_jam"]
         q_limp = 0.00278 * bws["c_runoff"] * i_jam * bws["area_ha"]
+        debit_list.append(q_limp)
         q_luap = max(0.0, q_limp - bws["Q_kap"])
         h_luap_m = hitung_tinggi_luapan_hidraulis(q_luap, bws["S_slope"], bws["lebar_dataran_banjir_m"])
 
         if q_luap > 0 and h_luap_m > 0:
-            rasio_ambang = min(0.95, bws["Q_kap"] / max(q_limp, 0.01))
-            menit_mulai_luap = int(round(tp_menit * rasio_ambang))
-            menit_puncak = int(round(tp_menit))
-            dt_mulai = sl["waktu_dt"] + timedelta(minutes=menit_mulai_luap)
-            dt_puncak = sl["waktu_dt"] + timedelta(minutes=menit_puncak)
-            info_waktu_luap = f"Mulai meluap ~{dt_mulai.strftime('%H:%M')} WITA (Puncak ~{dt_puncak.strftime('%H:%M')})"
-            status_slot = "AWAS MELUAP" if h_luap_m >= 0.5 else "WASPADA BANTARAN"
-
+            dt_mulai = sl["waktu_dt"] + timedelta(minutes=int(round(tp_menit * 0.5)))
             if slot_meluap_pertama is None:
-                slot_meluap_pertama = {
-                    "tanggal_jam_hujan": sl["waktu_dt"].strftime("%d %b %Y, %H:%M WITA"),
-                    "jam_mulai_luap": dt_mulai.strftime("%d %b %Y pukul %H:%M WITA"),
-                    "jam_puncak": dt_puncak.strftime("%H:%M WITA"),
-                    "intensitas": i_jam,
-                    "h_luap_m": h_luap_m,
-                    "dt_mulai": dt_mulai,
-                    "tp_menit": tp_menit
-                }
+                slot_meluap_pertama = {"dt_mulai": dt_mulai, "tp_menit": tp_menit}
             if h_luap_m > puncak_muka_air_m:
                 puncak_muka_air_m = h_luap_m
-                waktu_puncak_banjir = dt_puncak.strftime("%d %b %Y pukul %H:%M WITA")
-        else:
-            info_waktu_luap = "Tertampung di palung"
-            status_slot = "AMAN"
 
-        prediksi_slot_rows.append({
-            "Waktu Prakiraan (WITA)": sl["waktu_label"],
-            "Prakiraan Cuaca BMKG": sl["cuaca"],
-            "Hujan 3-Jam (mm)": sl["tp_3jam_mm"],
-            "Intensitas Efektif (mm/jam)": i_jam,
-            "Debit Sungai (m³/dtk)": round(q_limp, 2),
-            "Tinggi Luapan (m)": h_luap_m,
-            "Jendela Waktu Kritis Luapan": info_waktu_luap,
-            "Status": status_slot
-        })
+    q_puncak_simulasi = max(debit_list) if debit_list else 0.0
+    q_rata_rata_simulasi = float(np.mean(debit_list)) if debit_list else 0.0
+
+    # Tinggi muka air di dalam saluran (m)
+    if q_puncak_simulasi <= bws["Q_kap"]:
+        rasio_q = q_puncak_simulasi / max(bws["Q_kap"], 0.01)
+        tinggi_air_dalam_saluran = round(h_bank * (rasio_q ** 0.6), 2)
+    else:
+        tinggi_air_dalam_saluran = round(h_bank + puncak_muka_air_m, 2)
 
     if not bws["df_bldg"].empty:
-        est_waktu_list = []
-        est_indikasi_list = []
-        status_dampak_list = []
         kode_warna_list = []
-
         for _, row_b in bws["df_bldg"].iterrows():
             ambang_total_b = float(row_b["Ambang Kontur Efektif (m)"])
             jarak_b = float(row_b["Jarak Sungai (m)"])
             is_conn = bool(row_b["_is_conn"])
-
-            # Pelandaian muka air banjir (hydraulic gradient) menjauhi tebing sungai secara halus
             redaman_jarak = (jarak_b / float(RADIUS_SKRINING_M)) * 0.45
             tinggi_air_efektif = max(0.0, puncak_muka_air_m - redaman_jarak)
 
             if slot_meluap_pertama is not None and is_conn and tinggi_air_efektif > ambang_total_b:
-                proporsi_tinggi = min(1.0, ambang_total_b / max(tinggi_air_efektif, 0.01))
-                tambahan_menit = int(round((slot_meluap_pertama["tp_menit"] * 0.5) * proporsi_tinggi))
-                waktu_kena = slot_meluap_pertama["dt_mulai"] + timedelta(minutes=tambahan_menit)
                 selisih_cm = int(round((tinggi_air_efektif - ambang_total_b) * 100))
-
                 jml_rumah_terdampak += 1
-                if selisih_cm >= 20 or jarak_b <= 30.0:
-                    status_dampak_list.append("🔴 TERDAMPAK (Bahaya Tinggi)")
-                    kode_warna_list.append("MERAH")
-                else:
-                    status_dampak_list.append("🟠 TERDAMPAK (Genangan Ringan)")
-                    kode_warna_list.append("ORANYE")
-
-                est_waktu_list.append(f"⚠️ ~{waktu_kena.strftime('%d %b, %H:%M WITA')}")
-                est_indikasi_list.append(f"Potensi +{max(selisih_cm, 1)} cm")
+                kode_warna_list.append("MERAH" if (selisih_cm >= 20 or jarak_b <= 30.0) else "ORANYE")
             else:
-                status_dampak_list.append("🔵 BELUM TERDAMPAK / AMAN")
                 kode_warna_list.append("BIRU")
-                if slot_meluap_pertama is not None and not is_conn:
-                    est_waktu_list.append("Terlindung kontur tinggi")
-                elif slot_meluap_pertama is not None:
-                    est_waktu_list.append("Di atas elevasi muka air")
-                else:
-                    est_waktu_list.append("Aman (Belum ada luapan)")
-                est_indikasi_list.append("0 cm")
 
-        bws["df_bldg"]["Status Pemantauan"] = status_dampak_list
-        bws["df_bldg"]["Jendela Waktu Kritis"] = est_waktu_list
-        bws["df_bldg"]["Indikasi Genangan (Skrining)"] = est_indikasi_list
         bws["df_bldg"]["_warna"] = kode_warna_list
 
-        urutan_map = {"MERAH": 0, "ORANYE": 1, "BIRU": 2}
-        bws["df_bldg"]["_sort_key"] = bws["df_bldg"]["_warna"].map(urutan_map)
-        bws["df_bldg"] = bws["df_bldg"].sort_values(["_sort_key", "Jarak Sungai (m)"]).reset_index(drop=True)
-        bws["df_bldg"]["No"] = range(1, len(bws["df_bldg"]) + 1)
-
-hujan = status["curah_hujan_mm"]
-nowcast = status["nowcast_aktif"]
-
-if nowcast or slot_meluap_pertama is not None or hujan >= 20.0:
-    level = "AWAS / SIAGA - POTENSI LUAPAN TERDETEKSI" if slot_meluap_pertama else "WASPADA - HUJAN LEBAT BMKG"
-    bg_color, border_color, warna_pin = "#4a0e0e", "#ff4d4d", "red"
-elif hujan >= 5.0:
-    level = "WASPADA - HUJAN SEDANG"
-    bg_color, border_color, warna_pin = "#4a2c0e", "#ffa64d", "orange"
-else:
-    level = "AMAN - KONDISI NORMAL"
-    bg_color, border_color, warna_pin = "#0e3b1e", "#2ecc71", "#00FF00"
-
-banner_prediksi_waktu = ""
-if slot_meluap_pertama is not None:
-    banner_prediksi_waktu = (
-        f"<div style='margin-top:8px; padding:8px 12px; background:rgba(0,0,0,0.35); border-radius:6px; border:1px solid #ff8888;'>"
-        f"⏱️ <b>ESTIMASI JENDELA WAKTU KRITIS (BMKG + HIDROLIKA):</b> Hujan diprediksi mulai <b>{slot_meluap_pertama['tanggal_jam_hujan']}</b> "
-        f"({slot_meluap_pertama['intensitas']} mm/jam). Air diperkirakan meluap sekitar <b>{slot_meluap_pertama['jam_mulai_luap']}</b> "
-        f"(puncak <b>+{puncak_muka_air_m:.2f} m</b> pukul <b>{waktu_puncak_banjir}</b>) dan menyalakan merah/oranye <b>{jml_rumah_terdampak} rumah terdampak</b> dari {bws['jml_total_skrining']} rumah dalam koridor 150m."
-        f"</div>"
-    )
-else:
-    banner_prediksi_waktu = (
-        f"<div style='margin-top:8px; padding:6px 12px; background:rgba(0,0,0,0.25); border-radius:6px;'>"
-        f"⏱️ <b>PEMANTAUAN KORIDOR 150M:</b> Seluruh <b>{bws['jml_total_skrining']} rumah</b> terskrining berstatus <b>Belum Terdampak (Titik Biru)</b> karena prakiraan hujan 72 jam masih di bawah ambang luapan palung ({bws['I_meluap']:.1f} mm/jam)."
-        f"</div>"
-    ) if bws else ""
-
+# ==============================================================================
+# 6. TAMPILAN UTAMA GAYA CIVIL-COPILOT (HEADER -> PENAMPANG + METRIK -> MEDAN 3D)
+# ==============================================================================
 st.markdown(f"""
-<div style="background-color:{bg_color}; border-left: 6px solid {border_color}; padding: 16px 20px; border-radius: 8px; color: #ffffff; margin-bottom: 14px;">
-    <div style="display: flex; justify-content: space-between; align-items: center;">
-        <span style="font-size: 12px; letter-spacing: 1px; color: #cccccc;">● SISTEM MONITORING HIDROLOGI & EARLY WARNING SUNGAI (AUTO-REFRESH 5 MENIT)</span>
-        <span style="font-size: 12px; background: rgba(255,255,255,0.15); padding: 3px 10px; border-radius: 4px;">Update: {status['waktu_cek']}</span>
+<div style="text-align: center; padding: 6px 0 14px 0;">
+    <h1 style="margin: 0; font-size: 30px; font-weight: 800; letter-spacing: 1px;">
+        VALIDASI HIDROLIKA #051 &bull; KORIDOR SUNGAI BWS
+    </h1>
+    <div style="font-size: 15px; color: #94a3b8; margin-top: 4px;">
+        📍 {LABEL_WILAYAH_TAMPILAN} &nbsp;|&nbsp; <code>{LAT_LOKUS:.6f}, {LON_LOKUS:.6f}</code> &nbsp;|&nbsp; Update: {status['waktu_cek']}
     </div>
-    <h2 style="margin: 8px 0 4px 0; color: {border_color};">{level}</h2>
-    <div style="font-size: 14px; line-height: 1.6;">
-        <b>Lokus:</b> {status['wilayah_terbaca']} (<code>{LAT_LOKUS:.6f}, {LON_LOKUS:.6f}</code>) &nbsp;|&nbsp;
-        <b>Curah Hujan Saat Ini:</b> {hujan} mm ({status['sumber_data']})<br>
-        <b>Cuaca:</b> {status['kondisi_cuaca']} (Suhu: {status['suhu_c']} | RH: {status['kelembapan']}) &nbsp;|&nbsp;
-        <b>Nowcast BMKG:</b> {'⚠️ AKTIF - ' + status['pesan_nowcast'] if nowcast else 'Tidak ada peringatan cuaca ekstrem'}
-    </div>
-    {banner_prediksi_waktu}
 </div>
 """, unsafe_allow_html=True)
 
-# ==============================================================================
-# 6. PEMODELAN SPASIAL MORFOLOGI LEMBAH, KORIDOR 150M & BANGUNAN (FOLIUM + GEE)
-# ==============================================================================
-sel_bldg = st.session_state.get("selected_bldg")
-if sel_bldg:
-    map_center = [sel_bldg["Latitude"], sel_bldg["Longitude"]]
-    map_zoom = 19
-else:
-    mid_idx = len(active_coords) // 2
-    map_center = [active_coords[mid_idx][1], active_coords[mid_idx][0]]
-    map_zoom = 15
+if gee_aktif and bws is not None:
+    # BARIS ATAS: KIRI = PENAMPANG MELINTANG SALURAN | KANAN = KARTU DEBIT & TIRANTE
+    col_cross, col_metrics = st.columns([1.25, 1.0], gap="medium")
 
-m = folium.Map(location=map_center, zoom_start=map_zoom, tiles=None)
-
-folium.TileLayer(
-    tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-    attr="Esri WorldImagery",
-    name="Esri WorldImagery (Satelit)",
-    overlay=False,
-    control=True
-).add_to(m)
-
-Draw(
-    export=False,
-    edit_options={"edit": False, "remove": False},
-    draw_options={
-        "polyline": {"shapeOptions": {"color": "#00ffff", "weight": 4}},
-        "polygon": False,
-        "rectangle": False,
-        "circle": False,
-        "marker": False,
-        "circlemarker": False
-    }
-).add_to(m)
-
-if gee_aktif:
-    titik_lokus = ee.Geometry.Point([LON_LOKUS, LAT_LOKUS])
-    river_line = ee.Geometry.LineString(active_coords)
-    roi_kajian = river_line.buffer(800).union(titik_lokus.buffer(1200))
-
-    dem = (ee.ImageCollection("COPERNICUS/DEM/GLO30")
-           .select("DEM")
-           .mosaic()
-           .resample("bicubic")
-           .clip(roi_kajian))
-
-    if tampilkan_kontur:
-        lines = ee.List.sequence(0, 500, 2)
-        def create_contour(elev):
-            elev = ee.Number(elev)
-            return dem.subtract(elev).zeroCrossing().multiply(elev).selfMask()
-        contours = ee.ImageCollection(lines.map(create_contour)).mosaic()
-        add_ee_layer(m, contours, {"palette": ["#ffff00"]}, "Kontur Lembah Detail (Interval 2m)", show=True, opacity=0.5, geom_sig=geom_signature)
-
-    if is_mode_satelit:
-        merit = ee.Image("MERIT/Hydro/v1_0_1").clip(roi_kajian)
-        upa = merit.select("upa")
-        hand_merit = merit.select("hnd")
-        natural_stream_mask = upa.gt(0.25)
-
-        stream_vectors = natural_stream_mask.selfMask().reduceToVectors(
-            geometry=roi_kajian,
-            scale=30,
-            geometryType="polygon",
-            eightConnected=True,
-            maxPixels=1e8
+    with col_cross:
+        fig_cross = buat_grafik_penampang_melintang(
+            bentuk_penampang,
+            b_width,
+            h_bank,
+            tinggi_air_dalam_saluran,
+            h_bank + puncak_muka_air_m
         )
-        _, eff_hand_map, conn_mask_map = hitung_hand_dan_konektivitas_air(dem, stream_vectors.geometry(), max_dist_m=RADIUS_SKRINING_M)
-        flood_corridor = stream_vectors.geometry().buffer(RADIUS_SKRINING_M)
-        local_hand = hand_merit.updateMask(conn_mask_map.gt(0.5)).clip(flood_corridor)
-        riparian_geom = stream_vectors.geometry().buffer(radius_sempadan)
-    else:
-        _, eff_hand_map, conn_mask_map = hitung_hand_dan_konektivitas_air(dem, river_line, max_dist_m=RADIUS_SKRINING_M)
-        flood_corridor = river_line.buffer(RADIUS_SKRINING_M)
-        local_hand = eff_hand_map.updateMask(conn_mask_map.gt(0.5)).clip(flood_corridor)
-        riparian_geom = river_line.buffer(radius_sempadan)
+        st.pyplot(fig_cross, use_container_width=True)
 
-    zone_high = local_hand.lte(1.0).selfMask()
-    zone_med = local_hand.gt(1.0).And(local_hand.lte(2.0)).selfMask()
-    zone_low = local_hand.gt(2.0).And(local_hand.lte(3.5)).selfMask()
+    with col_metrics:
+        tc_td = timedelta(minutes=int(round(bws["tc_min"])))
+        waktu_tc_str = f"0:{int(bws['tc_min'] // 60):02d}:{int(bws['tc_min'] % 60):02d}"
+        status_badge_color = "#dc2626" if puncak_muka_air_m > 0 else "#0284c7"
+        status_badge_text = f"MELUAP (+{puncak_muka_air_m:.2f} m)" if puncak_muka_air_m > 0 else "AMAN TERTAMPUNG"
 
+        st.markdown(f"""
+        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 18px; color: #0f172a; margin-bottom: 10px;">
+            <div style="font-size: 11px; font-weight: 700; color: #64748b; letter-spacing: 0.6px;">
+                DEBIT PUNCAK TERCATAT (SIMULASI BMKG + GEE)
+            </div>
+            <div style="font-size: 32px; font-weight: 800; color: #0284c7; line-height: 1.15; margin: 2px 0 10px 0;">
+                {q_puncak_simulasi:.2f} m³/dtk
+            </div>
+            <div style="font-size: 11px; font-weight: 700; color: #64748b; letter-spacing: 0.6px;">
+                DEBIT RATA-RATA BERGERAK (72 JAM)
+            </div>
+            <div style="font-size: 26px; font-weight: 800; color: #0d9488; line-height: 1.15;">
+                {q_rata_rata_simulasi:.2f} m³/dtk
+            </div>
+        </div>
+
+        <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 16px; color: #0f172a; font-size: 13px;">
+            <div style="display:flex; justify-content:space-between; padding: 5px 0; border-bottom: 1px solid #f1f5f9;">
+                <span style="color:#64748b; font-weight:600;">WAKTU KONSENTRASI (Tc)</span>
+                <span style="font-weight:700;">{waktu_tc_str} ({bws['tc_min']:.1f} mnt)</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; padding: 5px 0; border-bottom: 1px solid #f1f5f9;">
+                <span style="color:#64748b; font-weight:600;">KAPASITAS PALUNG (Q_kap)</span>
+                <span style="font-weight:700;">{bws['Q_kap']:.2f} m³/dtk</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; padding: 5px 0; border-bottom: 1px solid #f1f5f9;">
+                <span style="color:#64748b; font-weight:600;">TINGGI MUKA AIR (TIRANTE)</span>
+                <span style="font-weight:700; color:{status_badge_color};">{tinggi_air_dalam_saluran:.2f} m ({status_badge_text})</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; padding: 5px 0; border-bottom: 1px solid #f1f5f9;">
+                <span style="color:#64748b; font-weight:600;">TINGGI TEBING MAKSIMUM</span>
+                <span style="font-weight:700;">{h_bank:.2f} m</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; padding: 5px 0;">
+                <span style="color:#64748b; font-weight:600;">RUMAH TERDAMPAK (150M)</span>
+                <span style="font-weight:800; color:{status_badge_color};">{jml_rumah_terdampak} / {bws['jml_total_skrining']} Unit</span>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+    # BARIS BAWAH: MODEL TOPOGRAFI 3D + TEKSTUR SATELIT + ANIMASI ALIRAN HIJAU
     try:
-        koridor_geojson = ee.FeatureCollection([ee.Feature(flood_corridor)]).getInfo()
-        folium.GeoJson(
-            koridor_geojson,
-            name="Batas Koridor Skrining 150m",
-            show=True,
-            style_function=lambda _: {
-                "color": "#38bdf8",
-                "weight": 1.5,
-                "dashArray": "5, 5",
-                "fillColor": "#38bdf8",
-                "fillOpacity": 0.05
+        lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(tuple(tuple(c) for c in active_coords), grid_n=85)
+        fig_3d = buat_figure_3d_civil_copilot(
+            lon_g, lat_g, z_g, rgb_g,
+            bws["df_bldg"],
+            active_coords,
+            eksagerasi=eksagerasi_z,
+            ada_luapan=(puncak_muka_air_m > 0)
+        )
+        st.plotly_chart(fig_3d, use_container_width=True, config={"displayModeBar": True})
+        st.caption("🧭 **Kontrol 3D:** Klik & geser untuk memutar sudut pandang lembah 3D | Gulir (*scroll*) untuk zoom | Tekan **▶ Simulasi Aliran Air** untuk melihat lintasan partikel limpasan hijau menuju palung sungai.")
+    except Exception as err_3d:
+        st.warning(f"Render medan 3D sedang memuat ulang: {err_3d}")
+
+    # TAB PENDUKUNG (PETA 2D EDITABLE & DATA TABEL BWS)
+    st.divider()
+    tab_2d, tab_tabel, tab_profil = st.tabs([
+        "🗺️ Peta 2D Interaktif (Gambar Garis Sungai & Titik Rumah)",
+        "📍 Daftar Koordinat Rumah Koridor 150m & Simulasi Debit",
+        "📈 Profil Memanjang Sungai (Long Section)"
+    ])
+
+    with tab_2d:
+        mid_idx = len(active_coords) // 2
+        m = folium.Map(location=[active_coords[mid_idx][1], active_coords[mid_idx][0]], zoom_start=15, tiles=None)
+        folium.TileLayer(
+            tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+            attr="Esri WorldImagery",
+            name="Esri WorldImagery (Satelit)",
+            overlay=False,
+            control=True
+        ).add_to(m)
+
+        Draw(
+            export=False,
+            edit_options={"edit": False, "remove": False},
+            draw_options={
+                "polyline": {"shapeOptions": {"color": "#00ffff", "weight": 4}},
+                "polygon": False, "rectangle": False, "circle": False, "marker": False, "circlemarker": False
             }
         ).add_to(m)
 
-        sempadan_geojson = ee.FeatureCollection([ee.Feature(riparian_geom)]).getInfo()
-        folium.GeoJson(
-            sempadan_geojson,
-            name=f"Sempadan Sungai {radius_sempadan}m (Permen PUPR 28/2015)",
-            show=True,
-            style_function=lambda _: {
-                "color": "#ffff00",
-                "weight": 2.5,
-                "fillColor": "#ffff00",
-                "fillOpacity": 0.18
-            }
-        ).add_to(m)
-    except Exception:
-        pass
-
-    add_ee_layer(m, zone_low, {"palette": ["#ffff00"]}, "Zona Banjir Ekstrem (2 - 3.5m Terhubung)", show=level.startswith("AWAS"), opacity=0.35, geom_sig=geom_signature)
-    add_ee_layer(m, zone_med, {"palette": ["#ff8800"]}, "Zona Banjir Sedang (1 - 2m Terhubung)", show=(not level.startswith("AMAN")), opacity=0.40, geom_sig=geom_signature)
-    add_ee_layer(m, zone_high, {"palette": ["#ff0000"]}, "Zona Bahaya Tinggi (0 - 1m Terhubung)", show=True, opacity=0.45, geom_sig=geom_signature)
-
-    if is_mode_satelit:
-        add_ee_layer(m, natural_stream_mask.selfMask(), {"palette": ["#00ffff"]}, "Alur Sungai Alami (Satelit MERIT Hydro)", show=True, opacity=0.95, geom_sig=geom_signature)
-    else:
-        fg_river = folium.FeatureGroup(name="Alur Sungai Kajian (Aktif)", show=True)
         folium.PolyLine(
             locations=[[c[1], c[0]] for c in active_coords],
             color="#00ffff",
             weight=4,
             opacity=0.95
-        ).add_to(fg_river)
-        fg_river.add_to(m)
+        ).add_to(m)
 
-    if bws is not None and not bws["df_bldg"].empty:
-        fg_bldg = folium.FeatureGroup(name=f"Titik Rumah Koridor 150m ({bws['jml_total_skrining']} Unit)", show=True)
-        df_render = bws["df_bldg"].iloc[::-1]
-        for _, row_b in df_render.iterrows():
-            warna_kat = str(row_b.get("_warna", "BIRU"))
-            is_selected = (sel_bldg is not None and sel_bldg["No"] == row_b["No"])
-            lat_v = row_b["Latitude"]
-            lon_v = row_b["Longitude"]
-            no_v = row_b["No"]
-
-            if is_selected:
-                r_dot = 9.0
-                c_stroke = "#ffffff"
-                c_fill = "#00ffff"
-                op_fill = 1.0
-                w_stroke = 2.5
-            elif warna_kat == "MERAH":
-                r_dot = 7.0
-                c_stroke = "#ffff00"
-                c_fill = "#ff0000"
-                op_fill = 0.98
-                w_stroke = 2.5
-            elif warna_kat == "ORANYE":
-                r_dot = 6.0
-                c_stroke = "#fde047"
-                c_fill = "#ff7b00"
-                op_fill = 0.92
-                w_stroke = 2.0
-            else:
-                r_dot = 4.0
-                c_stroke = "#1d4ed8"
-                c_fill = "#38bdf8"
-                op_fill = 0.65
-                w_stroke = 1.0
-
-            label_koordinat = f"#{no_v} ({lat_v:.6f}, {lon_v:.6f})"
-
-            folium.CircleMarker(
-                location=[lat_v, lon_v],
-                radius=r_dot,
-                color=c_stroke,
-                weight=w_stroke,
-                fill=True,
-                fill_color=c_fill,
-                fill_opacity=op_fill,
-                popup=folium.Popup(label_koordinat, max_width=220),
-                tooltip=label_koordinat
-            ).add_to(fg_bldg)
-        fg_bldg.add_to(m)
-
-    fc_monitor = ee.FeatureCollection([ee.Feature(titik_lokus)])
-    add_ee_layer(
-        m,
-        fc_monitor,
-        {"color": "white", "fillColor": warna_pin, "pointSize": 10, "width": 2},
-        f"Monitor Real-Time ({level.split()[0]} - {hujan} mm)",
-        show=True,
-        geom_sig=geom_signature
-    )
-
-folium.CircleMarker(
-    location=[LAT_LOKUS, LON_LOKUS],
-    radius=7,
-    color="white",
-    weight=2,
-    fill=True,
-    fill_color=border_color,
-    fill_opacity=0.9,
-    tooltip=f"({LAT_LOKUS:.6f}, {LON_LOKUS:.6f})"
-).add_to(m)
-
-folium.LayerControl(collapsed=False).add_to(m)
-
-map_output = st_folium(
-    m,
-    width=None,
-    height=600,
-    center=map_center,
-    zoom=map_zoom,
-    key=f"peta_banjir_v{st.session_state['draw_version']}_{geom_signature}",
-    returned_objects=["all_drawings", "last_active_drawing"]
-)
-
-drawn_coords = None
-if map_output:
-    last_draw = map_output.get("last_active_drawing")
-    if isinstance(last_draw, dict) and last_draw.get("geometry", {}).get("type") == "LineString":
-        drawn_coords = last_draw["geometry"].get("coordinates")
-    elif map_output.get("all_drawings"):
-        for item in reversed(map_output["all_drawings"]):
-            if isinstance(item, dict) and item.get("geometry", {}).get("type") == "LineString":
-                drawn_coords = item["geometry"].get("coordinates")
-                break
-
-if drawn_coords and len(drawn_coords) >= 2 and drawn_coords != st.session_state["manual_river_coords"]:
-    st.session_state["manual_river_coords"] = drawn_coords
-    st.session_state["custom_river_coords"] = drawn_coords
-    st.session_state["force_manual_mode"] = True
-    simpan_sungai_manual(drawn_coords)
-    st.session_state["selected_bldg"] = None
-    st.session_state["draw_version"] += 1
-    st.rerun()
-
-with st.sidebar:
-    with st.expander("📋 Koordinat Sungai Aktif (Salin / Copy)"):
-        st.code(json.dumps(active_coords), language="json")
-
-# ==============================================================================
-# 7. PANEL ANALISIS TEKNIS BWS: DAMPAK ASET, PROFIL SUNGAI & DESAIN KONSTRUKSI
-# ==============================================================================
-if gee_aktif and tampilkan_hidrologi and bws is not None:
-    st.divider()
-    st.subheader("📊 Evaluasi Kapasitas Palung, Pemantauan Rumah 150m & Triase Aset (BWS)")
-
-    st.markdown("##### 1. Perbandingan Kapasitas Palung Eksisting vs. Rencana Desain Konstruksi")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Kapasitas Eksisting (Q_eks)", f"{bws['Q_kap']:.2f} m³/dtk", f"Ambang: {bws['I_meluap']:.1f} mm/jam", delta_color="off")
-    c2.metric(
-        "Kapasitas Desain BWS (Q_des)",
-        f"{bws['Q_desain']:.2f} m³/dtk",
-        f"+{(bws['Q_desain'] - bws['Q_kap']):.2f} m³/dtk (Ambang: {bws['I_meluap_des']:.1f} mm/jam)"
-    )
-    c3.metric("Panjang & Kemiringan Sungai", f"{bws['L_m']:.0f} m", f"Slope: {bws['S_slope']:.4f} | Tc: {bws['tc_min']:.1f} mnt", delta_color="off")
-    c4.metric("Koefisien Limpasan DAS (C)", f"{bws['c_runoff']:.2f}", "Berbasis Tutupan Lahan ESA 10m", delta_color="off")
-
-    st.markdown(f"##### 2. Status Pemantauan Semua Rumah (Koridor 150m) & Sempadan {radius_sempadan}m")
-    a1, a2, a3, a4 = st.columns(4)
-    a1.metric("Total Rumah Terskrining (150m)", f"{bws['jml_total_skrining']} Unit", f"Terdampak Air: {jml_rumah_terdampak} Unit", delta_color="off")
-    a2.metric("Rumah Terdampak (Menyala)", f"{jml_rumah_terdampak} Unit", f"Aman (Biru): {max(0, bws['jml_total_skrining'] - jml_rumah_terdampak)} Unit", delta_color="inverse")
-    a3.metric(f"Bangunan di Sempadan {radius_sempadan}m", f"{bws['jml_sempadan']} Unit", "Permen PUPR No. 28/2015", delta_color="off")
-    a4.metric("Zona Genangan Terhubung (<2m)", f"{bws['luas_gen_ha']} Ha", f"Sawah: {bws['luas_sawah_ha']} Ha | Mukim: {bws['luas_mukim_ha']} Ha", delta_color="off")
-
-    tab_pred, tab1, tab2, tab3 = st.tabs([
-        "⏱️ Estimasi Jendela Waktu Kritis Luapan (Prakiraan BMKG 72 Jam)",
-        "📋 Tabel Simulasi Debit & Efektivitas Tanggul",
-        "📈 Profil Memanjang Sungai (Long Section) & Hidrograf Banjir",
-        "📍 Daftar Pemantauan Semua Rumah Koridor 150m (Menyala = Terdampak, Biru = Aman)"
-    ])
-
-    with tab_pred:
-        st.caption(f"Sinkronisasi otomatis data prakiraan cuaca 3-jaman BMKG {LABEL_WILAYAH_TAMPILAN} dengan kapasitas palung sungai ($Q_{{max}}$) dan waktu konsentrasi ($T_c$).")
-        df_pred = pd.DataFrame(prediksi_slot_rows)
-        st.dataframe(df_pred, width="stretch", hide_index=True)
-
-    with tab1:
-        st.dataframe(bws["df_sim"], width="stretch", hide_index=True)
-
-    with tab2:
-        col_g1, col_g2 = st.columns(2)
-        with col_g1:
-            st.markdown("**Profil Memanjang Dasar Sungai (Longitudinal Profile)**")
-            fig1, ax1 = plt.subplots(figsize=(6, 3.5))
-            ax1.plot(bws["prof_dist"], bws["prof_elev"], marker="o", color="#00d4ff", linewidth=2, label="Elevasi Dasar Sungai (DEM)")
-            ax1.fill_between(bws["prof_dist"], bws["prof_elev"], min(bws["prof_elev"]) - 2, color="#00d4ff", alpha=0.15)
-            ax1.set_xlabel("Jarak dari Hulu ke Hilir (m)")
-            ax1.set_ylabel("Elevasi (mdpl)")
-            ax1.grid(True, linestyle="--", alpha=0.3)
-            ax1.legend()
-            st.pyplot(fig1)
-            st.caption("Segmen curam berpotensi mengalami gerusan tebing (scouring), sedangkan segmen landai rawan pendangkalan sedimen.")
-
-        with col_g2:
-            st.markdown("**Kurva Hidrograf Banjir Sintetik (Skenario Hujan 50 mm/jam)**")
-            tc = max(bws["tc_min"], 10.0)
-            tp = 0.6 * tc
-            tb = 2.67 * tp
-            t_arr = np.linspace(0, tb * 1.4, 100)
-            q_peak = float(bws["df_sim"].loc[2, "Debit Banjir (m³/dtk)"])
-            q_arr = np.where(
-                t_arr <= tp,
-                q_peak * (t_arr / tp),
-                np.maximum(0, q_peak * (1 - (t_arr - tp) / (tb - tp)))
-            )
-            fig2, ax2 = plt.subplots(figsize=(6, 3.5))
-            ax2.plot(t_arr, q_arr, color="#ff6b6b", linewidth=2.5, label="Debit Banjir (50 mm/jam)")
-            ax2.axhline(bws["Q_kap"], color="#feca57", linestyle="--", linewidth=1.8, label=f"Kapasitas Eksisting ({bws['Q_kap']:.2f} m³/dtk)")
-            ax2.axhline(bws["Q_desain"], color="#1dd1a1", linestyle="-.", linewidth=1.8, label=f"Kapasitas Desain BWS ({bws['Q_desain']:.2f} m³/dtk)")
-            ax2.set_xlabel("Waktu Sejak Awal Hujan (Menit)")
-            ax2.set_ylabel("Debit Aliran (m³/dtk)")
-            ax2.grid(True, linestyle="--", alpha=0.3)
-            ax2.legend(fontsize=8)
-            st.pyplot(fig2)
-            st.caption(f"Puncak banjir tiba dalam ±{tp:.0f} menit setelah hujan lebat dimulai di hulu DAS.")
-
-    with tab3:
         if not bws["df_bldg"].empty:
-            st.info(
-                "ℹ️ **Pemantauan Koridor 150 Meter:** Seluruh rumah dalam radius **150 m** dari garis sungai aktif tampil berwarna. "
-                "Rumah yang diprediksi terdampak luapan air akan **menyala merah/oranye**, sedangkan rumah aman tampil **biru biasa**. Klik titik di peta untuk melihat nomor & koordinatnya."
-            )
-            st.caption("💡 **Tip Interaktif:** Klik kotak centang di sebelah kiri salah satu baris bangunan di bawah untuk melihat posisinya menyala di peta atas.")
-            df_tampil = bws["df_bldg"].drop(columns=["_is_conn", "_warna", "_sort_key"], errors="ignore")
+            for _, row_b in bws["df_bldg"].iloc[::-1].iterrows():
+                w_kat = row_b["_warna"]
+                lat_v, lon_v, no_v = row_b["Latitude"], row_b["Longitude"], row_b["No"]
+                if w_kat == "MERAH":
+                    r_d, c_s, c_f, op_f = 7.0, "#ffff00", "#ff0000", 0.98
+                elif w_kat == "ORANYE":
+                    r_d, c_s, c_f, op_f = 6.0, "#fde047", "#ff7b00", 0.92
+                else:
+                    r_d, c_s, c_f, op_f = 4.0, "#1d4ed8", "#38bdf8", 0.65
 
-            col_dl1, col_dl2 = st.columns(2)
-            csv_data = df_tampil.to_csv(index=False).encode("utf-8")
-            col_dl1.download_button(
-                label="📥 Unduh Tabel Pemantauan Semua Rumah 150m (CSV)",
-                data=csv_data,
-                file_name="pemantauan_rumah_koridor_150m_dumati_talumelito.csv",
-                mime="text/csv"
-            )
-            col_dl2.download_button(
-                label="🗺️ Unduh Peta Titik Rumah 150m (GeoJSON untuk ArcGIS/QGIS)",
-                data=bws["geojson_bldg"],
-                file_name="rumah_koridor_150m_dumati_talumelito.geojson",
-                mime="application/geo+json"
-            )
+                lbl = f"#{no_v} ({lat_v:.6f}, {lon_v:.6f})"
+                folium.CircleMarker(
+                    location=[lat_v, lon_v],
+                    radius=r_d,
+                    color=c_s,
+                    weight=1.5,
+                    fill=True,
+                    fill_color=c_f,
+                    fill_opacity=op_f,
+                    popup=folium.Popup(lbl, max_width=220),
+                    tooltip=lbl
+                ).add_to(m)
 
-            event = st.dataframe(
-                df_tampil,
-                width="stretch",
-                hide_index=True,
-                on_select="rerun",
-                selection_mode="single-row",
-                key="tabel_bangunan_interaktif"
-            )
+        map_output = st_folium(
+            m,
+            width=None,
+            height=480,
+            key=f"peta_2d_v{st.session_state['draw_version']}_{geom_signature}",
+            returned_objects=["all_drawings", "last_active_drawing"]
+        )
+        drawn_coords = None
+        if map_output:
+            last_draw = map_output.get("last_active_drawing")
+            if isinstance(last_draw, dict) and last_draw.get("geometry", {}).get("type") == "LineString":
+                drawn_coords = last_draw["geometry"].get("coordinates")
+        if drawn_coords and len(drawn_coords) >= 2 and drawn_coords != st.session_state["manual_river_coords"]:
+            st.session_state["manual_river_coords"] = drawn_coords
+            st.session_state["custom_river_coords"] = drawn_coords
+            st.session_state["force_manual_mode"] = True
+            simpan_sungai_manual(drawn_coords)
+            st.session_state["draw_version"] += 1
+            st.rerun()
 
-            selected_rows = event.selection.rows if event and hasattr(event, "selection") else []
-            if selected_rows:
-                chosen = df_tampil.iloc[selected_rows[0]].to_dict()
-                if st.session_state.get("selected_bldg") != chosen:
-                    st.session_state["selected_bldg"] = chosen
-                    st.rerun()
-            elif st.session_state.get("selected_bldg") is not None:
-                st.session_state["selected_bldg"] = None
-                st.rerun()
-        else:
-            st.info("Tidak ditemukan bangunan dalam koridor 150 meter pada garis sungai yang dipilih.")
+    with tab_tabel:
+        st.dataframe(bws["df_sim"], use_container_width=True, hide_index=True)
+        if not bws["df_bldg"].empty:
+            df_tampil = bws["df_bldg"].drop(columns=["_is_conn", "_warna"], errors="ignore")
+            st.dataframe(df_tampil, use_container_width=True, hide_index=True)
 
-# ==============================================================================
-# 8. DOKUMENTASI METODOLOGI & CATATAN KALIBRASI TEKNIS (TRANSPARANSI BWS)
-# ==============================================================================
-lebar_fp_str = f"{bws['lebar_dataran_banjir_m']:.1f} m" if bws is not None else "65.0 m"
-st.divider()
-with st.expander("📘 Metodologi Hidrologi, Persamaan Hidrolika & Batasan Teknis (Untuk Tinjauan BWS)"):
-    st.markdown(f"""
-    **1. Parameter & Persamaan Hidrologi-Hidrolika:**
-- **Debit Puncak Limpasan (Metode Rasional Modifikasi):** $Q = 0,00278 \\cdot C \\cdot I \\cdot A$, dengan koefisien limpasan komposit ($C$) diturunkan secara spasial dari tutupan lahan **ESA WorldCover 10m** (Hutan: $0,25$; Lahan Terbuka/Pertanian: $0,55$; Permukiman/Terbangun: $0,85$).
-- **Kapasitas Tampung Palung & Tinggi Luapan (Persamaan Manning):** $Q_{{\\text{{kap}}}} = \\frac{{1}}{{n}} \\cdot A \\cdot R^{{2/3}} \\cdot S^{{1/2}}$ untuk palung eksisting ($n = {n_manning:.3f}$) maupun desain ($n = {n_desain:.3f}$), sedangkan tinggi luapan di bantaran dihitung melalui $h_{{\\text{{luap}}}} = \\left(\\frac{{Q_{{\\text{{luap}}}} \\cdot n_{{\\text{{bantaran}}}}}}{{W_{{\\text{{fp}}}} \\cdot S^{{1/2}}}}\\right)^{{3/5}}$ dengan lebar dataran banjir terhubung $W_{{\\text{{fp}}}} = \\text{{{lebar_fp_str}}}$.
-- **Waktu Konsentrasi & Hidrograf:** Menggunakan **Rumus Kirpich** ($T_c = 0,0195 \\cdot L^{{0,77}} \\cdot S^{{-0,385}}$) yang dipadukan dengan **Hidrograf Satuan Sintetik (HSS) Segitiga SCS** ($T_p = 0,6 T_c$; $T_b = 2,67 T_p$).
-- **Skrining Dinamis Koridor 150m & Kontur Berjenjang:** Seluruh tapak bangunan **Google Open Buildings v3** dalam koridor **150 m** di sepanjang alur sungai aktif dievaluasi terhadap **HAND (*Height Above Nearest Drainage*)** berbasis DEM halus & perambatan jarak-elevasi kumulatif (*cumulativeCost*), serta zona penyangga **{radius_sempadan} m** sesuai **Permen PUPR No. 28/PRT/M/2015** (*{label_sempadan_pilihan}*).
-
-    **2. Ruang Lingkup, Akurasi Titik Rumah & Rekomendasi Tindak Lanjut:**
-- Sistem ini dirancang sebagai **Instrumen Skrining Cepat (*Rapid Assessment*), Pemantauan Dampak & Peringatan Dini (*Early Warning*)** berbasis integrasi data satelit dan prakiraan cuaca real-time BMKG (3-jaman & Nowcast).
-- Karena resolusi spasial DEM global adalah 30 meter dan data tapak bangunan bersifat 2D (belum memuat elevasi peil lantai rumah panggung maupun jaringan drainase mikro), status merah/biru pada level titik bangunan merepresentasikan **prioritas survei & evakuasi**, bukan kepastian tinggi genangan absolut per rumah.
-- Untuk tahap **Detail Engineering Design (DED)** dan penetapan elevasi mercu tanggul final, hasil skrining ini direkomendasikan untuk dikalibrasi menggunakan **pengukuran batimetri/potongan melintang terestrial (Total Station/Waterpass)**, data **Pos Duga Air (PDA) & Pos Curah Hujan (PCH) telemetri BWS**, serta pemodelan hidrodinamika 1D/2D (**HEC-RAS**) guna memperhitungkan efek pembendungan hilir (*backwater*).
-    """)
+    with tab_profil:
+        fig_p, ax_p = plt.subplots(figsize=(8, 3.2))
+        ax_p.plot(bws["prof_dist"], bws["prof_elev"], marker="o", color="#0284c7", linewidth=2)
+        ax_p.fill_between(bws["prof_dist"], bws["prof_elev"], min(bws["prof_elev"]) - 2, color="#38bdf8", alpha=0.2)
+        ax_p.set_xlabel("Jarak Hulu ke Hilir (m)")
+        ax_p.set_ylabel("Elevasi (mdpl)")
+        ax_p.grid(True, linestyle="--", alpha=0.4)
+        st.pyplot(fig_p)
