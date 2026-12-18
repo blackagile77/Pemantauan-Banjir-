@@ -457,7 +457,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=180, cache_ver="v16_threejs_orbit_bmkg_3d"):
+def ambil_model_medan_3d(coords_tuple, grid_n=180, cache_ver="v17_ribbon_water_and_realistic_bmkg"):
     coords = list(coords_tuple)
     lons = [c[0] for c in coords]
     lats = [c[1] for c in coords]
@@ -526,23 +526,21 @@ def render_kanvas_3d_threejs(
 ):
     """
     Kanvas 3D WebGL berbasis Three.js + OrbitControls:
-    - Kamera 3D 100% bebas diputar (orbit), digeser (pan), dan di-zoom saat simulasi berjalan.
-    - Tombol '▶ Mulai Simulasi (Loop Tanpa Henti)' memutar partikel hujan & aliran permukaan secara kontinu.
-    - Tombol '🌦️ Simulasi Prediksi BMKG (72 Jam)' memutar rangkaian jadwal prediksi BMKG 3 hari ke depan
-      dan memperbarui hujan, debit, warna/lebar sungai, serta HUD waktu secara otomatis.
+    - Badan air sungai berbentuk pita permukaan air (Water Surface Ribbon) yang mengisi palung sungai
+      dan naik-turun ketinggian/lebar genangannya sesuai debit hujan BMKG (bukan tabung/batang).
+    - Pada mode Prediksi BMKG (72 Jam), hujan dan limpasan lereng hanya mengalir saat slot BMKG memiliki
+      curah hujan (> 0 mm/jam). Saat cuaca cerah/kering (0 mm/jam), hujan & limpasan lereng berhenti.
     """
     ny, nx = z_grid.shape
     z_min = float(np.nanmin(z_grid))
     z_max = float(np.nanmax(z_grid))
     z_range = max(z_max - z_min, 1.0)
 
-    # Normalisasi koordinat ruang Three.js: X [-1, 1], Z [-1, 1], Y (tinggi) [0, 0.32 * eksagerasi]
     x_norm = np.linspace(-1.0, 1.0, nx)
     y_norm = np.linspace(-1.0, 1.0, ny)
     x_mesh, y_mesh = np.meshgrid(x_norm, y_norm)
     z_vis = ((z_grid - z_min) / z_range) * (0.32 * eksagerasi)
 
-    # Susun vertex medan & warna RGB
     verts = []
     colors = []
     for iy in range(ny):
@@ -560,7 +558,7 @@ def render_kanvas_3d_threejs(
             d = c + 1
             indices.extend([a, b, c, b, d, c])
 
-    # Alur Sungai Utama (122 Titik Manual)
+    # Alur Sungai Utama
     riv_pts = []
     riv_ix_list, riv_iy_list = [], []
     for r_lon, r_lat in active_coords:
@@ -568,7 +566,11 @@ def render_kanvas_3d_threejs(
         iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - r_lat)), 0, ny - 1))
         riv_ix_list.append(ix)
         riv_iy_list.append(iy)
-        riv_pts.append([round(float(x_mesh[iy, ix]), 4), round(float(z_vis[iy, ix] + 0.008), 4), round(float(-y_mesh[iy, ix]), 4)])
+        riv_pts.append([
+            round(float(x_mesh[iy, ix]), 4),
+            round(float(z_vis[iy, ix] + 0.0022), 4),
+            round(float(-y_mesh[iy, ix]), 4)
+        ])
 
     # Jalur Limpasan & Partikel Air Permukaan
     z_hydro = gaussian_filter(z_grid, sigma=1.6)
@@ -594,7 +596,7 @@ def render_kanvas_3d_threejs(
         ix = np.clip(np.round(px).astype(int), 0, nx - 1)
         iy = np.clip(np.round(py).astype(int), 0, ny - 1)
         particle_paths[:, s, 0] = np.round(x_mesh[iy, ix], 4)
-        particle_paths[:, s, 1] = np.round(z_vis[iy, ix] + 0.006, 4)
+        particle_paths[:, s, 1] = np.round(z_vis[iy, ix] + 0.004, 4)
         particle_paths[:, s, 2] = np.round(-y_mesh[iy, ix], 4)
 
         hit = river_mask[iy, ix]
@@ -612,7 +614,7 @@ def render_kanvas_3d_threejs(
             col_hex = "#ff0000" if w_kat == "MERAH" else ("#ff8800" if w_kat == "ORANYE" else "#38bdf8")
             bldg_pts.append({
                 "x": round(float(x_mesh[iy, ix]), 4),
-                "y": round(float(z_vis[iy, ix] + 0.011), 4),
+                "y": round(float(z_vis[iy, ix] + 0.008), 4),
                 "z": round(float(-y_mesh[iy, ix]), 4),
                 "color": col_hex
             })
@@ -680,7 +682,7 @@ def render_kanvas_3d_threejs(
           font-size: 12px;
           color: #0f172a;
           box-shadow: 0 2px 6px rgba(0,0,0,0.06);
-          min-width: 245px;
+          min-width: 260px;
         }}
         #legend-box {{
           position: absolute; bottom: 48px; right: 12px; z-index: 20;
@@ -723,9 +725,9 @@ def render_kanvas_3d_threejs(
         </div>
 
         <div id="legend-box">
-          <div class="leg-item"><span class="dot" style="background:#00f5ff;"></span> Alur Sungai Utama (Normal)</div>
-          <div class="leg-item"><span class="dot" style="background:#ff2a55;"></span> Alur Sungai Meluap (&gt; Q_kap)</div>
-          <div class="leg-item"><span class="dot" style="background:#39ff14;"></span> Aliran Air Permukaan</div>
+          <div class="leg-item"><span class="dot" style="background:#0284c7;"></span> Badan Air Sungai (Normal)</div>
+          <div class="leg-item"><span class="dot" style="background:#e11d48;"></span> Badan Air Meluap (&gt; Q_kap)</div>
+          <div class="leg-item"><span class="dot" style="background:#39ff14;"></span> Aliran Limpasan Permukaan</div>
           <div class="leg-item"><span class="dot" style="background:#38bdf8;"></span> Hujan Turun &amp; Rumah Koridor 150m</div>
           <div class="leg-item"><span class="dot" style="background:#ff0000;"></span> Rumah Terdampak Luapan</div>
         </div>
@@ -733,7 +735,7 @@ def render_kanvas_3d_threejs(
         <div id="timeline-bar">
           <span style="font-weight:700;">Jadwal BMKG:</span>
           <input type="range" id="bmkg-slider" min="0" max="23" value="0" step="1" />
-          <span id="slider-label" style="font-weight:700; min-width:130px; text-align:right;">Slot #1</span>
+          <span id="slider-label" style="font-weight:700; min-width:145px; text-align:right;">Slot #1</span>
         </div>
       </div>
 
@@ -752,7 +754,6 @@ def render_kanvas_3d_threejs(
         renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
         container.appendChild(renderer.domElement);
 
-        // OrbitControls bebas 360 derajat setiap saat
         const controls = new THREE.OrbitControls(camera, renderer.domElement);
         controls.enableDamping = true;
         controls.dampingFactor = 0.07;
@@ -762,7 +763,6 @@ def render_kanvas_3d_threejs(
         controls.target.set(0, 0.08, 0);
         controls.update();
 
-        // Pencahayaan
         const ambLight = new THREE.AmbientLight(0xffffff, 0.85);
         scene.add(ambLight);
         const dirLight = new THREE.DirectionalLight(0xffffff, 0.45);
@@ -783,30 +783,86 @@ def render_kanvas_3d_threejs(
         const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
         scene.add(terrainMesh);
 
-        // 2. Garis Alur Sungai Utama (3D Tube agar ketebalan bisa berubah dinamis)
-        const rivVectors = DATA.riv_pts.map(p => new THREE.Vector3(p[0], p[1], p[2]));
-        const rivCurve = new THREE.CatmullRomCurve3(rivVectors);
-        const rivGeo = new THREE.TubeGeometry(rivCurve, 220, 0.0085, 8, false);
-        const rivMat = new THREE.MeshBasicMaterial({{ color: 0x00f5ff }});
-        const rivMesh = new THREE.Mesh(rivGeo, rivMat);
-        scene.add(rivMesh);
+        // 2. Permukaan Badan Air Sungai Pipih (Water Ribbon Mesh mengikuti lembah sungai)
+        const rawVectors = DATA.riv_pts.map(p => new THREE.Vector3(p[0], p[1], p[2]));
+        const rivCurve = new THREE.CatmullRomCurve3(rawVectors);
+        const nSeg = 260;
+        const centerPts = rivCurve.getPoints(nSeg);
+        const tangents = [];
+        for (let i = 0; i <= nSeg; i++) {{
+          tangents.push(rivCurve.getTangent(i / nSeg).normalize());
+        }}
+
+        const ribbonVerts = new Float32Array((nSeg + 1) * 2 * 3);
+        const ribbonIndices = [];
+        for (let i = 0; i < nSeg; i++) {{
+          const a = i * 2;
+          const b = a + 1;
+          const c = (i + 1) * 2;
+          const d = c + 1;
+          ribbonIndices.push(a, b, c, b, d, c);
+        }}
+
+        const ribbonGeo = new THREE.BufferGeometry();
+        ribbonGeo.setAttribute('position', new THREE.BufferAttribute(ribbonVerts, 3));
+        ribbonGeo.setIndex(ribbonIndices);
+
+        const ribbonMat = new THREE.MeshBasicMaterial({{
+          color: 0x0284c7,
+          transparent: true,
+          opacity: 0.88,
+          side: THREE.DoubleSide,
+          depthWrite: false
+        }});
+        const waterRibbonMesh = new THREE.Mesh(ribbonGeo, ribbonMat);
+        scene.add(waterRibbonMesh);
+
+        let lastHalfW = -1;
+        let lastDepthOff = -1;
+        function updateWaterRibbonGeometry(halfWidth, depthOffset) {{
+          if (Math.abs(halfWidth - lastHalfW) < 0.0002 && Math.abs(depthOffset - lastDepthOff) < 0.0002) {{
+            return;
+          }}
+          lastHalfW = halfWidth;
+          lastDepthOff = depthOffset;
+          const posArr = ribbonGeo.attributes.position.array;
+          for (let i = 0; i <= nSeg; i++) {{
+            const pt = centerPts[i];
+            const tan = tangents[i];
+            let nx = -tan.z;
+            let nz = tan.x;
+            const len = Math.hypot(nx, nz) || 1.0;
+            nx /= len;
+            nz /= len;
+
+            const base = i * 6;
+            posArr[base]     = pt.x + nx * halfWidth;
+            posArr[base + 1] = pt.y + depthOffset;
+            posArr[base + 2] = pt.z + nz * halfWidth;
+            posArr[base + 3] = pt.x - nx * halfWidth;
+            posArr[base + 4] = pt.y + depthOffset;
+            posArr[base + 5] = pt.z - nz * halfWidth;
+          }}
+          ribbonGeo.attributes.position.needsUpdate = true;
+        }}
+        updateWaterRibbonGeometry(0.011, 0.0012);
 
         // Penanda Hulu & Hilir
         const huluMesh = new THREE.Mesh(
-          new THREE.SphereGeometry(0.018, 12, 12),
+          new THREE.SphereGeometry(0.013, 12, 12),
           new THREE.MeshBasicMaterial({{ color: 0x0284c7 }})
         );
-        huluMesh.position.copy(rivVectors[0]);
+        huluMesh.position.copy(rawVectors[0]);
         scene.add(huluMesh);
 
         const hilirMesh = new THREE.Mesh(
-          new THREE.SphereGeometry(0.018, 12, 12),
+          new THREE.SphereGeometry(0.013, 12, 12),
           new THREE.MeshBasicMaterial({{ color: 0xdc2626 }})
         );
-        hilirMesh.position.copy(rivVectors[rivVectors.length - 1]);
+        hilirMesh.position.copy(rawVectors[rawVectors.length - 1]);
         scene.add(hilirMesh);
 
-        // 3. Garis Jejak Limpasan Statis + Partikel Aliran Bergerak Tanpa Henti
+        // 3. Jalur Limpasan & Partikel Air Permukaan
         const paths = DATA.paths;
         const nPart = paths.length;
         const nSteps = paths[0].length;
@@ -820,13 +876,11 @@ def render_kanvas_3d_threejs(
         }}
         const traceGeo = new THREE.BufferGeometry();
         traceGeo.setAttribute('position', new THREE.Float32BufferAttribute(traceVerts, 3));
-        const traceLines = new THREE.LineSegments(
-          traceGeo,
-          new THREE.LineBasicMaterial({{ color: 0x16a34a, transparent: true, opacity: 0.45 }})
-        );
+        const traceMat = new THREE.LineBasicMaterial({{ color: 0x16a34a, transparent: true, opacity: 0.42 }});
+        const traceLines = new THREE.LineSegments(traceGeo, traceMat);
         scene.add(traceLines);
 
-        // Partikel hijau neon bergerak
+        // Partikel limpasan lereng
         const partPositions = new Float32Array(nPart * 3);
         const partOffsets = new Float32Array(nPart);
         for (let i = 0; i < nPart; i++) {{
@@ -837,11 +891,24 @@ def render_kanvas_3d_threejs(
         }}
         const partGeo = new THREE.BufferGeometry();
         partGeo.setAttribute('position', new THREE.BufferAttribute(partPositions, 3));
-        const partPoints = new THREE.Points(
-          partGeo,
-          new THREE.PointsMaterial({{ color: 0x39ff14, size: 0.015 }})
-        );
+        const partMat = new THREE.PointsMaterial({{ color: 0x39ff14, size: 0.014, transparent: true, opacity: 0.95 }});
+        const partPoints = new THREE.Points(partGeo, partMat);
         scene.add(partPoints);
+
+        // Partikel aliran dasar di dalam alur sungai (baseflow)
+        const nRivPart = 85;
+        const rivPartPos = new Float32Array(nRivPart * 3);
+        const rivPartOffsets = new Float32Array(nRivPart);
+        for (let k = 0; k < nRivPart; k++) {{
+          rivPartOffsets[k] = k / nRivPart;
+        }}
+        const rivPartGeo = new THREE.BufferGeometry();
+        rivPartGeo.setAttribute('position', new THREE.BufferAttribute(rivPartPos, 3));
+        const rivPartPoints = new THREE.Points(
+          rivPartGeo,
+          new THREE.PointsMaterial({{ color: 0xe0f2fe, size: 0.010 }})
+        );
+        scene.add(rivPartPoints);
 
         // 4. Tetesan Hujan Jatuh dari Langit
         const maxRain = 450;
@@ -865,7 +932,7 @@ def render_kanvas_3d_threejs(
         // 5. Titik Rumah Koridor 150m
         DATA.bldgs.forEach(b => {{
           const m = new THREE.Mesh(
-            new THREE.SphereGeometry(b.color === '#ff0000' ? 0.013 : 0.009, 10, 10),
+            new THREE.SphereGeometry(b.color === '#ff0000' ? 0.012 : 0.0085, 10, 10),
             new THREE.MeshBasicMaterial({{ color: b.color }})
           );
           m.position.set(b.x, b.y, b.z);
@@ -878,6 +945,7 @@ def render_kanvas_3d_threejs(
         let bmkgIdx = 0;
         let bmkgTimer = 0;
         let flowClock = 0;
+        let baseflowClock = 0;
 
         const slider = document.getElementById('bmkg-slider');
         const sliderLabel = document.getElementById('slider-label');
@@ -917,15 +985,18 @@ def render_kanvas_3d_threejs(
 
         function updateHUDandRiver(rainMm, debitQ, timeText, cuacaText) {{
           const meluap = debitQ > DATA.q_kap;
+          const rasioIsi = Math.min(1.0, debitQ / Math.max(DATA.q_kap, 0.1));
+
           if (meluap) {{
-            rivMat.color.setHex(0xff2a55);
-            rivMesh.scale.set(1.45, 1.45, 1.45);
+            ribbonMat.color.setHex(0xe11d48);
+            const extraLuap = Math.min(0.018, (debitQ - DATA.q_kap) * 0.0022);
+            updateWaterRibbonGeometry(0.016 + extraLuap, 0.0045);
           }} else if (rainMm > 0.1) {{
-            rivMat.color.setHex(0xf59e0b);
-            rivMesh.scale.set(1.15, 1.15, 1.15);
+            ribbonMat.color.setHex(0x0ea5e9);
+            updateWaterRibbonGeometry(0.011 + rasioIsi * 0.004, 0.0015 + rasioIsi * 0.002);
           }} else {{
-            rivMat.color.setHex(0x00f5ff);
-            rivMesh.scale.set(1.0, 1.0, 1.0);
+            ribbonMat.color.setHex(0x0284c7);
+            updateWaterRibbonGeometry(0.0095, 0.0010);
           }}
 
           document.getElementById('hud-mode').innerText =
@@ -938,10 +1009,10 @@ def render_kanvas_3d_threejs(
             statEl.innerText = `Status: 🚨 MELUAP (Kapasitas ${{DATA.q_kap}} m³/dtk)`;
             statEl.style.color = '#dc2626';
           }} else if (rainMm > 0.1) {{
-            statEl.innerText = 'Status: 🌧️ HUJAN TURUN (Tertampung)';
+            statEl.innerText = 'Status: 🌧️ HUJAN & LIMPASAN AKTIF (Tertampung)';
             statEl.style.color = '#d97706';
           }} else {{
-            statEl.innerText = 'Status: ✅ AMAN TERTAMPUNG';
+            statEl.innerText = 'Status: ☀️ KERING / ALIRAN DASAR NORMAL';
             statEl.style.color = '#16a34a';
           }}
         }}
@@ -952,7 +1023,6 @@ def render_kanvas_3d_threejs(
           const dt = Math.min((now - lastTime) / 1000, 0.1);
           lastTime = now;
 
-          // Selalu update OrbitControls agar rotasi mouse 100% mulus bahkan saat jeda atau simulasi
           controls.update();
 
           let curRain = DATA.default_rain;
@@ -963,7 +1033,7 @@ def render_kanvas_3d_threejs(
           if (simMode === 'bmkg' && DATA.bmkg.length > 0) {{
             if (!isPaused) {{
               bmkgTimer += dt;
-              if (bmkgTimer >= 1.1) {{
+              if (bmkgTimer >= 1.2) {{
                 bmkgTimer = 0;
                 bmkgIdx = (bmkgIdx + 1) % DATA.bmkg.length;
                 slider.value = bmkgIdx;
@@ -978,29 +1048,52 @@ def render_kanvas_3d_threejs(
           }} else {{
             const slot0 = DATA.bmkg[bmkgIdx] || {{}};
             sliderLabel.innerText = `${{slot0['Waktu (WITA)'] || 'Slot #1'}}`;
+            // Pada mode loop kontinu, pastikan ada aliran uji minimal agar animasi terlihat hidup
+            curRain = Math.max(DATA.default_rain, 12.0);
+            curDebit = Math.max(DATA.default_q, 0.85);
           }}
 
           updateHUDandRiver(curRain, curDebit, curTime, curCuaca);
 
-          if (!isPaused) {{
-            // Gerakkan partikel air permukaan terus-menerus
-            flowClock += dt * (8.0 + Math.min(curRain, 50) * 0.2);
-            const posArr = partGeo.attributes.position.array;
-            for (let i = 0; i < nPart; i++) {{
-              const age = (flowClock + partOffsets[i]) % (nSteps - 1);
-              const idx0 = Math.floor(age);
-              const frac = age - idx0;
-              const p0 = paths[i][idx0];
-              const p1 = paths[i][idx0 + 1];
-              posArr[i * 3] = p0[0] + (p1[0] - p0[0]) * frac;
-              posArr[i * 3 + 1] = p0[1] + (p1[1] - p0[1]) * frac;
-              posArr[i * 3 + 2] = p0[2] + (p1[2] - p0[2]) * frac;
-            }}
-            partGeo.attributes.position.needsUpdate = true;
+          // Sembunyikan limpasan lereng jika hujan = 0 mm/jam pada mode Prediksi BMKG
+          const adaHujan = curRain > 0.1;
+          partPoints.visible = adaHujan;
+          traceLines.visible = adaHujan;
 
-            // Gerakkan rintik hujan jatuh dari langit
+          if (!isPaused) {{
+            // 1. Aliran dasar di dalam sungai (selalu mengalir pelan dari hulu ke hilir)
+            baseflowClock = (baseflowClock + dt * (0.04 + Math.min(curDebit, 10) * 0.012)) % 1.0;
+            const rivArr = rivPartGeo.attributes.position.array;
+            for (let k = 0; k < nRivPart; k++) {{
+              const u = (baseflowClock + rivPartOffsets[k]) % 1.0;
+              const segIdx = Math.min(nSeg, Math.floor(u * nSeg));
+              const pt = centerPts[segIdx];
+              rivArr[k * 3]     = pt.x;
+              rivArr[k * 3 + 1] = pt.y + lastDepthOff + 0.0012;
+              rivArr[k * 3 + 2] = pt.z;
+            }}
+            rivPartGeo.attributes.position.needsUpdate = true;
+
+            // 2. Limpasan permukaan lereng (hanya bergerak jika curRain > 0.1 mm/jam)
+            if (adaHujan) {{
+              flowClock += dt * (6.5 + Math.min(curRain, 50) * 0.22);
+              const posArr = partGeo.attributes.position.array;
+              for (let i = 0; i < nPart; i++) {{
+                const age = (flowClock + partOffsets[i]) % (nSteps - 1);
+                const idx0 = Math.floor(age);
+                const frac = age - idx0;
+                const p0 = paths[i][idx0];
+                const p1 = paths[i][idx0 + 1];
+                posArr[i * 3] = p0[0] + (p1[0] - p0[0]) * frac;
+                posArr[i * 3 + 1] = p0[1] + (p1[1] - p0[1]) * frac;
+                posArr[i * 3 + 2] = p0[2] + (p1[2] - p0[2]) * frac;
+              }}
+              partGeo.attributes.position.needsUpdate = true;
+            }}
+
+            // 3. Rintik hujan jatuh dari langit (hanya turun jika curRain > 0.1 mm/jam)
             const rArr = rainGeo.attributes.position.array;
-            const activeDrops = curRain <= 0.1 ? 0 : Math.min(maxRain, Math.floor(80 + (curRain / 45) * (maxRain - 80)));
+            const activeDrops = !adaHujan ? 0 : Math.min(maxRain, Math.floor(80 + (curRain / 45) * (maxRain - 80)));
             const fallSpeed = 0.65 + Math.min(curRain, 60) * 0.015;
             for (let r = 0; r < maxRain; r++) {{
               const base = r * 6;
@@ -1375,7 +1468,7 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v16_threejs_orbit_bmkg_3d_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v17_ribbon_water_and_realistic_bmkg_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
@@ -1550,12 +1643,12 @@ if gee_aktif and bws is not None:
         df_bmkg_3d = pd.DataFrame(bmkg_rows_3hari)
         st.dataframe(df_bmkg_3d, width="stretch", height=225, hide_index=True)
 
-    # BARIS BAWAH: KANVAS 3D THREE.JS (ROTASI ORBIT 360° BEBAS + SIMULASI LOOP & BMKG 72 JAM)
+    # BARIS BAWAH: KANVAS 3D THREE.JS (BADAN AIR PIPIH + ROTASI ORBIT 360° + SIMULASI BMKG 72 JAM)
     try:
         lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
             tuple(tuple(c) for c in active_coords),
             grid_n=180,
-            cache_ver="v16_threejs_orbit_bmkg_3d"
+            cache_ver="v17_ribbon_water_and_realistic_bmkg"
         )
         render_kanvas_3d_threejs(
             lon_g, lat_g, z_g, rgb_g,
@@ -1570,7 +1663,8 @@ if gee_aktif and bws is not None:
         )
         st.caption(
             "🎮 **Kontrol Peta 3D (WebGL 60 FPS):** Tahan klik kiri mouse untuk memutar 360° (*orbit*), klik kanan untuk menggeser (*pan*), "
-            "dan *scroll* roda mouse untuk *zoom* kapan saja baik saat simulasi **Loop Tanpa Henti** maupun **Simulasi Prediksi BMKG (72 Jam)** berjalan."
+            "dan *scroll* roda mouse untuk *zoom*. Badan air sungai ditampilkan sebagai permukaan air 3D yang mengisi lembah sungai "
+            "dan bereaksi langsung terhadap jadwal hujan BMKG 72 jam."
         )
     except Exception as err_3d:
         st.warning(f"Render medan 3D sedang memuat ulang: {err_3d}")
