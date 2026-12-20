@@ -12,3 +12,4 @@ requests
 plotly
 scipy
 Pillow
+python-docx
