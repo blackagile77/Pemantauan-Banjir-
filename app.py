@@ -28,7 +28,7 @@ from streamlit_folium import st_folium
 # 1. KONFIGURASI HALAMAN & AUTO-REFRESH (SETIAP 5 MENIT)
 # ==============================================================================
 st.set_page_config(
-    page_title="Sistem Pemodelan Hidrolika 3D & Peringatan Dini Banjir - BWS",
+    page_title="Sistem Survei Awal Hidrolika 3D & Peringatan Dini Banjir - BWS",
     page_icon="🌊",
     layout="wide"
 )
@@ -260,10 +260,10 @@ def baca_shp_sungai_zip(uploaded_zip):
     return None
 
 # ==============================================================================
-# SIDEBAR PARAMETER
+# SIDEBAR PARAMETER SURVEI AWAL BWS (RINGKAS & FOKUS)
 # ==============================================================================
 with st.sidebar:
-    st.header("⚙️ Parameter Sungai & Simulasi 3D")
+    st.header("⚙️ Parameter Survei Awal BWS")
 
     if st.session_state.get("force_manual_mode"):
         st.session_state["sumber_alur_radio"] = "Gambar Manual di Peta / Default"
@@ -327,7 +327,7 @@ with st.sidebar:
         st.rerun()
 
     st.divider()
-    st.subheader("📐 Penampang Melintang Saluran")
+    st.subheader("📐 Penampang Eksisting Saluran")
     bentuk_penampang = st.selectbox(
         "Bentuk Geometri Penampang:",
         [
@@ -340,12 +340,6 @@ with st.sidebar:
     b_width = st.number_input("Lebar Dasar / Diameter (m)", min_value=0.6, max_value=50.0, value=4.0, step=0.2)
     h_bank = st.number_input("Tinggi Tebing / Dinding (m)", min_value=0.5, max_value=10.0, value=1.2, step=0.1)
     n_manning = st.number_input("Kekasaran Manning (n)", min_value=0.012, max_value=0.150, value=0.045, step=0.005, format="%.3f")
-
-    st.divider()
-    st.subheader("🏗️ Simulasi Desain Konstruksi BWS")
-    b_desain = st.number_input("Lebar Rencana Normalisasi (m)", min_value=1.0, max_value=60.0, value=6.0, step=0.5)
-    h_tanggul = st.number_input("Penambahan Tinggi Tanggul (m)", min_value=0.0, max_value=5.0, value=1.0, step=0.2)
-    n_desain = st.number_input("Kekasaran Desain Beton (n)", min_value=0.012, max_value=0.050, value=0.025, step=0.002, format="%.3f")
 
     st.divider()
     st.subheader("⚖️ Regulasi Sempadan (Permen PUPR 28/2015)")
@@ -458,7 +452,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=180, cache_ver="v19_white_bldgs_narrow_river_realtime_bmkg"):
+def ambil_model_medan_3d(coords_tuple, grid_n=180, cache_ver="v20_bws_survey_edition"):
     coords = list(coords_tuple)
     lons = [c[0] for c in coords]
     lats = [c[1] for c in coords]
@@ -546,13 +540,6 @@ def render_kanvas_3d_threejs(
     intensitas_default=0.0, debit_default=0.0, h_luap_default=0.0,
     initial_slot_idx=0
 ):
-    """
-    Kanvas 3D WebGL berbasis Three.js + OrbitControls:
-    - Bangunan 3D berwarna putih (#ffffff) mengikuti bentuk poligon atap asli.
-    - Lebar pita sungai proporsional ramping agar tidak menabrak bangunan di bantaran.
-    - Mode Prediksi BMKG terkunci pada jam sekarang (WITA) dan berganti otomatis mengikuti waktu nyata
-      atau ketika pengguna menggeser slider jadwal di bagian bawah.
-    """
     ny, nx = z_grid.shape
     z_min = float(np.nanmin(z_grid))
     z_max = float(np.nanmax(z_grid))
@@ -590,7 +577,6 @@ def render_kanvas_3d_threejs(
             d = c + 1
             indices.extend([a, b, c, b, d, c])
 
-    # Alur Sungai Utama
     riv_pts = []
     riv_ix_list, riv_iy_list = [], []
     for r_lon, r_lat in active_coords:
@@ -604,7 +590,6 @@ def render_kanvas_3d_threejs(
             round(float(-y_mesh[iy, ix]), 4)
         ])
 
-    # Jalur Limpasan & Partikel Air Permukaan
     z_hydro = gaussian_filter(z_grid, sigma=1.6)
     river_mask = np.zeros((ny, nx), dtype=bool)
     for ix_r, iy_r in zip(riv_ix_list, riv_iy_list):
@@ -636,7 +621,6 @@ def render_kanvas_3d_threejs(
         px = np.clip(px + vx[iy, ix] * spd, 2, nx - 3)
         py = np.clip(py + vy[iy, ix] * spd, 2, ny - 3)
 
-    # Ekstrusi Bangunan 3D Putih Bersih Mengikuti Poligon Atap Asli
     bldg_polys_3d = []
     if df_bldg is not None and not df_bldg.empty:
         for _, rb in df_bldg.iterrows():
@@ -644,7 +628,6 @@ def render_kanvas_3d_threejs(
             iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - rb["Latitude"])), 0, ny - 1))
             ground_y = round(float(z_vis[iy, ix]), 5)
             w_kat = rb.get("_warna", "BIRU")
-            # Bangunan aman berwarna putih bersih (#ffffff), terdampak berwarna oranye/merah
             col_hex = "#ef4444" if w_kat == "MERAH" else ("#f97316" if w_kat == "ORANYE" else "#ffffff")
             edge_hex = "#991b1b" if w_kat == "MERAH" else ("#9a3412" if w_kat == "ORANYE" else "#334155")
 
@@ -815,7 +798,6 @@ def render_kanvas_3d_threejs(
         dirLight.position.set(1.5, 3.0, 2.0);
         scene.add(dirLight);
 
-        // 1. Medan Topografi 3D + Citra Satelit
         const terrainGeo = new THREE.BufferGeometry();
         terrainGeo.setAttribute('position', new THREE.Float32BufferAttribute(DATA.verts, 3));
         terrainGeo.setAttribute('color', new THREE.Float32BufferAttribute(DATA.colors, 3));
@@ -829,7 +811,6 @@ def render_kanvas_3d_threejs(
         const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
         scene.add(terrainMesh);
 
-        // 2. Permukaan Badan Air Sungai Ramping (Proporsional di dalam alur lembah)
         const rawVectors = DATA.riv_pts.map(p => new THREE.Vector3(p[0], p[1], p[2]));
         const rivCurve = new THREE.CatmullRomCurve3(rawVectors);
         const nSeg = 260;
@@ -891,10 +872,8 @@ def render_kanvas_3d_threejs(
           }}
           ribbonGeo.attributes.position.needsUpdate = true;
         }}
-        // Ukuran awal ramping agar tidak mengenai bangunan di bantaran
         updateWaterRibbonGeometry(0.0042, 0.0010);
 
-        // Penanda Hulu & Hilir
         const huluMesh = new THREE.Mesh(
           new THREE.SphereGeometry(0.011, 12, 12),
           new THREE.MeshBasicMaterial({{ color: 0x0284c7 }})
@@ -909,7 +888,6 @@ def render_kanvas_3d_threejs(
         hilirMesh.position.copy(rawVectors[rawVectors.length - 1]);
         scene.add(hilirMesh);
 
-        // 3. Jalur Limpasan & Partikel Air Permukaan
         const paths = DATA.paths;
         const nPart = paths.length;
         const nSteps = paths[0].length;
@@ -941,7 +919,6 @@ def render_kanvas_3d_threejs(
         const partPoints = new THREE.Points(partGeo, partMat);
         scene.add(partPoints);
 
-        // Partikel aliran dasar di dalam alur sungai
         const nRivPart = 85;
         const rivPartPos = new Float32Array(nRivPart * 3);
         const rivPartOffsets = new Float32Array(nRivPart);
@@ -956,7 +933,6 @@ def render_kanvas_3d_threejs(
         );
         scene.add(rivPartPoints);
 
-        // 4. Tetesan Hujan Jatuh dari Langit
         const maxRain = 450;
         const rainPos = new Float32Array(maxRain * 2 * 3);
         const rainX = new Float32Array(maxRain);
@@ -975,7 +951,6 @@ def render_kanvas_3d_threejs(
         );
         scene.add(rainLines);
 
-        // 5. Bangunan 3D Putih Bersih Mengikuti Poligon Atap Asli
         const bldgGroup = new THREE.Group();
         DATA.bldg_polys.forEach(b => {{
           if (!b.pts || b.pts.length < 3) return;
@@ -1009,10 +984,7 @@ def render_kanvas_3d_threejs(
         }});
         scene.add(bldgGroup);
 
-        // =========================================================================
-        // KONTROL SIMULASI REAL-TIME SESUAI JAM SEKARANG (TIDAK LOMPAT CEPAT)
-        // =========================================================================
-        let simMode = 'bmkg'; // Default langsung mengikuti kondisi BMKG jam sekarang
+        let simMode = 'bmkg';
         let isPaused = false;
         let userManualSlider = false;
         let bmkgIdx = Math.min(Math.max(0, DATA.initial_slot), Math.max(0, DATA.bmkg.length - 1));
@@ -1033,7 +1005,6 @@ def render_kanvas_3d_threejs(
           btn.classList.add('active');
         }}
 
-        // Fungsi mencari slot BMKG yang paling sesuai dengan jam WITA sekarang secara real-time
         function getCurrentWitaSlotIndex() {{
           if (!DATA.bmkg || DATA.bmkg.length === 0) return 0;
           const nowUtcMs = Date.now();
@@ -1053,7 +1024,7 @@ def render_kanvas_3d_threejs(
         btnBmkg.onclick = () => {{
           simMode = 'bmkg';
           isPaused = false;
-          userManualSlider = false; // Kembali mengunci ke jam sekarang
+          userManualSlider = false;
           bmkgIdx = getCurrentWitaSlotIndex();
           slider.value = bmkgIdx;
           setActiveBtn(btnBmkg);
@@ -1070,7 +1041,6 @@ def render_kanvas_3d_threejs(
           setActiveBtn(btnPause);
         }};
 
-        // Pengguna bisa menggeser slider ke jam tertentu dan animasi tetap berputar hanya di jam tersebut
         slider.oninput = (e) => {{
           bmkgIdx = parseInt(e.target.value, 10);
           userManualSlider = true;
@@ -1083,7 +1053,6 @@ def render_kanvas_3d_threejs(
           const meluap = debitQ > DATA.q_kap;
           const rasioIsi = Math.min(1.0, debitQ / Math.max(DATA.q_kap, 0.1));
 
-          // Lebar sungai ramping agar tetap di dalam palung dan tidak mengenai bangunan
           if (meluap) {{
             ribbonMat.color.setHex(0xe11d48);
             const extraLuap = Math.min(0.0085, (debitQ - DATA.q_kap) * 0.0011);
@@ -1133,7 +1102,6 @@ def render_kanvas_3d_threejs(
           let isNowSlot = !userManualSlider;
 
           if (simMode === 'bmkg' && DATA.bmkg.length > 0) {{
-            // Jika pengguna tidak menggeser slider manual, otomatis sinkron ke jam WITA real-time
             if (!userManualSlider) {{
               const liveIdx = getCurrentWitaSlotIndex();
               if (liveIdx !== bmkgIdx) {{
@@ -1162,7 +1130,6 @@ def render_kanvas_3d_threejs(
           traceLines.visible = adaHujan;
 
           if (!isPaused) {{
-            // Aliran dasar dalam sungai terus berputar halus pada kondisi jam aktif
             baseflowClock = (baseflowClock + dt * (0.04 + Math.min(curDebit, 10) * 0.012)) % 1.0;
             const rivArr = rivPartGeo.attributes.position.array;
             for (let k = 0; k < nRivPart; k++) {{
@@ -1293,7 +1260,7 @@ def buat_grafik_penampang_melintang(bentuk, b_w, h_b, h_air_sekarang, h_air_maks
     return fig
 
 @st.cache_data(ttl=3600)
-def analisis_lengkap_bws(bentuk_pen, b_w, h_b, n_man, b_des, h_tanggul_add, n_des, rad_semp, coords_tuple, mode_satelit=False):
+def analisis_survei_awal_bws(bentuk_pen, b_w, h_b, n_man, rad_semp, coords_tuple, mode_satelit=False):
     coords = list(coords_tuple)
     r_line = ee.Geometry.LineString(coords)
 
@@ -1362,9 +1329,6 @@ def analisis_lengkap_bws(bentuk_pen, b_w, h_b, n_man, b_des, h_tanggul_add, n_de
     Q_kap, _ = hitung_kapasitas_penampang(bentuk_pen, b_w, h_b, n_man, S_slope)
     I_meluap = Q_kap / (0.00278 * c_runoff * area_ha)
 
-    Q_desain, _ = hitung_kapasitas_penampang("Persegi Beton / Pasangan Batu", b_des, h_b + h_tanggul_add, n_des, S_slope)
-    I_meluap_des = Q_desain / (0.00278 * c_runoff * area_ha)
-
     f_corr = r_geom_aktif.buffer(RADIUS_SKRINING_M)
     f_corr_bounds = f_corr.bounds(1)
     raw_hand, eff_hand, conn_mask = hitung_hand_dan_konektivitas_air(dem_c, r_geom_aktif, max_dist_m=RADIUS_SKRINING_M)
@@ -1374,6 +1338,7 @@ def analisis_lengkap_bws(bentuk_pen, b_w, h_b, n_man, b_des, h_tanggul_add, n_de
 
     l_hand_conn = eff_hand.updateMask(conn_mask.gt(0.5))
     sempadan_geom = r_geom_aktif.buffer(rad_semp)
+    sempadan_geojson = sempadan_geom.getInfo()
 
     genangan_mask = l_hand_conn.lte(2.0)
     luas_gen_m2 = area_img.updateMask(genangan_mask).reduceRegion(ee.Reducer.sum(), f_corr, 10).get("area").getInfo() or 0.0
@@ -1485,7 +1450,6 @@ def analisis_lengkap_bws(bentuk_pen, b_w, h_b, n_man, b_des, h_tanggul_add, n_de
     for nama, intensitas in skenario:
         Q_limp = 0.00278 * c_runoff * intensitas * area_ha
         Q_luap_eks = max(0.0, Q_limp - Q_kap)
-        Q_luap_des = max(0.0, Q_limp - Q_desain)
         tinggi_gen = hitung_tinggi_luapan_hidraulis(Q_luap_eks, S_slope, lebar_dataran_banjir_m)
 
         unit_kena_sken = 0
@@ -1497,15 +1461,13 @@ def analisis_lengkap_bws(bentuk_pen, b_w, h_b, n_man, b_des, h_tanggul_add, n_de
                     unit_kena_sken += 1
 
         ket_eks = "AMAN" if Q_luap_eks == 0 else ("BANJIR MERENDAM BANTARAN" if tinggi_gen >= 0.8 else "WASPADA (Meluap ke bantaran)")
-        ket_des = "AMAN (Tertampung Desain)" if Q_luap_des == 0 else f"Masih Luap {Q_luap_des:.2f} m³/dtk"
         rows.append({
             "Skenario Hujan": nama,
             "Debit Banjir (m³/dtk)": round(Q_limp, 2),
             "Luapan Eksisting (m³/dtk)": round(Q_luap_eks, 2),
             "Tinggi Luapan (m)": round(tinggi_gen, 2),
             "Rumah Terdampak (Unit)": f"{unit_kena_sken} / {jml_total_skrining}",
-            "Status Eksisting": ket_eks,
-            "Status Pasca Tanggul/Normalisasi": ket_des
+            "Status Kondisi Eksisting": ket_eks
         })
 
     return {
@@ -1516,20 +1478,18 @@ def analisis_lengkap_bws(bentuk_pen, b_w, h_b, n_man, b_des, h_tanggul_add, n_de
         "tc_min": tc_min,
         "Q_kap": Q_kap,
         "I_meluap": I_meluap,
-        "Q_desain": Q_desain,
-        "I_meluap_des": I_meluap_des,
         "lebar_dataran_banjir_m": lebar_dataran_banjir_m,
         "jml_total_skrining": jml_total_skrining,
         "jml_sempadan": jml_sempadan,
         "kolom_sempadan": kolom_sempadan,
+        "sempadan_geojson": sempadan_geojson,
         "luas_gen_ha": round(luas_gen_m2 / 10000.0, 2),
         "luas_sawah_ha": round(luas_sawah_m2 / 10000.0, 2),
         "luas_mukim_ha": round(luas_mukim_m2 / 10000.0, 2),
         "prof_dist": prof_dist,
         "prof_elev": prof_elev,
         "df_sim": pd.DataFrame(rows),
-        "df_bldg": pd.DataFrame(bldg_rows),
-        "geojson_bldg": json.dumps(all_bldg_list)
+        "df_bldg": pd.DataFrame(bldg_rows)
     }
 
 # ==============================================================================
@@ -1575,15 +1535,14 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v19_white_bldgs_narrow_river_realtime_bmkg_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v20_bws_survey_edition_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
 if gee_aktif:
-    with st.spinner("Memuat peta 2D interaktif, medan 3D, bangunan 3D putih & prakiraan BMKG jam sekarang..."):
-        bws = analisis_lengkap_bws(
+    with st.spinner("Memuat data survei awal BWS, zona sempadan, medan 3D & prakiraan BMKG..."):
+        bws = analisis_survei_awal_bws(
             bentuk_penampang, b_width, h_bank, n_manning,
-            b_desain, h_tanggul, n_desain,
             radius_sempadan,
             tuple(tuple(c) for c in active_coords),
             mode_satelit=is_mode_satelit
@@ -1655,6 +1614,7 @@ if bws is not None:
 
     if not bws["df_bldg"].empty:
         kode_warna_list = []
+        status_genang_list = []
         for _, row_b in bws["df_bldg"].iterrows():
             ambang_total_b = float(row_b["Ambang Kontur Efektif (m)"])
             jarak_b = float(row_b["Jarak Sungai (m)"])
@@ -1666,10 +1626,13 @@ if bws is not None:
                 selisih_cm = int(round((tinggi_air_efektif - ambang_total_b) * 100))
                 jml_rumah_terdampak += 1
                 kode_warna_list.append("MERAH" if (selisih_cm >= 20 or jarak_b <= 30.0) else "ORANYE")
+                status_genang_list.append(f"Terdampak (+{selisih_cm} cm)")
             else:
                 kode_warna_list.append("BIRU")
+                status_genang_list.append("Aman")
 
         bws["df_bldg"]["_warna"] = kode_warna_list
+        bws["df_bldg"]["Status Genangan"] = status_genang_list
 
 # ==============================================================================
 # 6. TAMPILAN UTAMA
@@ -1677,7 +1640,7 @@ if bws is not None:
 st.markdown(f"""
 <div style="text-align: center; padding: 6px 0 14px 0;">
     <h1 style="margin: 0; font-size: 30px; font-weight: 800; letter-spacing: 1px;">
-        VALIDASI HIDROLIKA #051 &bull; KORIDOR SUNGAI BWS
+        SURVEI AWAL HIDROLIKA &bull; KORIDOR SUNGAI BWS
     </h1>
     <div style="font-size: 15px; color: #94a3b8; margin-top: 4px;">
         📍 {LABEL_WILAYAH_TAMPILAN} &nbsp;|&nbsp; <code>{LAT_LOKUS:.6f}, {LON_LOKUS:.6f}</code> &nbsp;|&nbsp; Update: {status['waktu_cek']}
@@ -1698,6 +1661,19 @@ if gee_aktif and bws is not None:
             overlay=False,
             control=True
         ).add_to(m)
+
+        # Zona Buffer Garis Sempadan Sungai (Permen PUPR 28/2015)
+        if bws.get("sempadan_geojson"):
+            folium.GeoJson(
+                bws["sempadan_geojson"],
+                name=f"Garis Sempadan ({radius_sempadan}m)",
+                style_function=lambda _: {
+                    "fillColor": "#f59e0b",
+                    "color": "#fbbf24",
+                    "weight": 1.5,
+                    "fillOpacity": 0.22
+                }
+            ).add_to(m)
 
         Draw(
             export=False,
@@ -1726,7 +1702,7 @@ if gee_aktif and bws is not None:
                 else:
                     r_d, c_s, c_f, op_f = 4.0, "#1d4ed8", "#38bdf8", 0.65
 
-                lbl = f"#{no_v} ({lat_v:.6f}, {lon_v:.6f})"
+                lbl = f"#{no_v} | Jarak: {row_b['Jarak Sungai (m)']}m | {row_b[bws['kolom_sempadan']]}"
                 folium.CircleMarker(
                     location=[lat_v, lon_v],
                     radius=r_d,
@@ -1735,14 +1711,14 @@ if gee_aktif and bws is not None:
                     fill=True,
                     fill_color=c_f,
                     fill_opacity=op_f,
-                    popup=folium.Popup(lbl, max_width=220),
+                    popup=folium.Popup(lbl, max_width=240),
                     tooltip=lbl
                 ).add_to(m)
 
         map_output = st_folium(
             m,
             width=None,
-            height=545,
+            height=585,
             key=f"peta_2d_atas_v{st.session_state['draw_version']}_{geom_signature}",
             returned_objects=["all_drawings", "last_active_drawing"]
         )
@@ -1773,10 +1749,10 @@ if gee_aktif and bws is not None:
                 {q_puncak_simulasi:.2f} m³/dtk
             </div>
             <div style="font-size: 11px; font-weight: 700; color: #64748b; letter-spacing: 0.6px;">
-                DEBIT RATA-RATA BERGERAK (72 JAM)
+                PANJANG SURVEI ALUR &amp; LUAS DTA
             </div>
-            <div style="font-size: 22px; font-weight: 800; color: #0d9488; line-height: 1.15;">
-                {q_rata_rata_simulasi:.2f} m³/dtk
+            <div style="font-size: 20px; font-weight: 800; color: #0d9488; line-height: 1.15;">
+                {bws['L_m']:.0f} m &bull; {bws['area_ha']:.1f} Ha
             </div>
         </div>
 
@@ -1794,11 +1770,11 @@ if gee_aktif and bws is not None:
                 <span style="font-weight:700; color:{status_badge_color};">{tinggi_air_dalam_saluran:.2f} m ({status_badge_text})</span>
             </div>
             <div style="display:flex; justify-content:space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
-                <span style="color:#64748b; font-weight:600;">TINGGI TEBING MAKSIMUM</span>
-                <span style="font-weight:700;">{h_bank:.2f} m</span>
+                <span style="color:#64748b; font-weight:600;">BANGUNAN DI SEMPADAN ({radius_sempadan}M)</span>
+                <span style="font-weight:800; color:#d97706;">{bws['jml_sempadan']} / {bws['jml_total_skrining']} Unit</span>
             </div>
             <div style="display:flex; justify-content:space-between; padding: 4px 0;">
-                <span style="color:#64748b; font-weight:600;">RUMAH TERDAMPAK (150M)</span>
+                <span style="color:#64748b; font-weight:600;">RUMAH TERDAMPAK LUAPAN (150M)</span>
                 <span style="font-weight:800; color:{status_badge_color};">{jml_rumah_terdampak} / {bws['jml_total_skrining']} Unit</span>
             </div>
         </div>
@@ -1814,12 +1790,12 @@ if gee_aktif and bws is not None:
         df_bmkg_tampil = pd.DataFrame(bmkg_rows_3hari).drop(columns=["waktu_iso"], errors="ignore")
         st.dataframe(df_bmkg_tampil, width="stretch", height=225, hide_index=True)
 
-    # BARIS 2: KANVAS 3D THREE.JS (BANGUNAN 3D PUTIH + SUNGAI RAMPING + REAL-TIME JAM SEKARANG)
+    # BARIS 2: KANVAS 3D THREE.JS
     try:
         lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
             tuple(tuple(c) for c in active_coords),
             grid_n=180,
-            cache_ver="v19_white_bldgs_narrow_river_realtime_bmkg"
+            cache_ver="v20_bws_survey_edition"
         )
         render_kanvas_3d_threejs(
             lon_g, lat_g, z_g, rgb_g,
@@ -1835,17 +1811,16 @@ if gee_aktif and bws is not None:
         )
         st.caption(
             "🎮 **Kontrol Peta 3D (WebGL 60 FPS):** Tahan klik kiri mouse untuk memutar 360° (*orbit*), klik kanan untuk menggeser (*pan*), "
-            "dan *scroll* roda mouse untuk *zoom*. Simulasi BMKG terkunci otomatis pada jam sekarang (WITA) dan berganti mengikuti jam berikutnya; "
-            "geser bilah jadwal di bawah jika ingin melihat simulasi pada jam prediksi lainnya."
+            "dan *scroll* roda mouse untuk *zoom*. Simulasi BMKG terkunci otomatis pada jam sekarang (WITA); geser bilah jadwal di bawah untuk pratinjau jam prediksi lainnya."
         )
     except Exception as err_3d:
         st.warning(f"Render medan 3D sedang memuat ulang: {err_3d}")
 
-    # BARIS 3: TAB CROSS SECTION + TABEL KOORDINAT + PROFIL MEMANJANG
+    # BARIS 3: TAB CROSS SECTION + TABEL INVENTARISASI & EKSPOR CSV + PROFIL MEMANJANG
     st.divider()
     tab_cross, tab_tabel, tab_profil = st.tabs([
         "📐 Penampang Melintang Saluran (Cross Section)",
-        "📍 Daftar Koordinat Rumah Koridor 150m & Simulasi Debit",
+        "📍 Inventarisasi Bangunan Koridor 150m & Simulasi Debit",
         "📈 Profil Memanjang Sungai (Long Section)"
     ])
 
@@ -1860,10 +1835,21 @@ if gee_aktif and bws is not None:
         st.pyplot(fig_cross, width="stretch")
 
     with tab_tabel:
+        st.subheader("Simulasi Debit Skenario Hujan")
         st.dataframe(bws["df_sim"], width="stretch", hide_index=True)
+
+        st.subheader("Daftar Koordinat Bangunan Koridor 150m & Status Sempadan")
         if not bws["df_bldg"].empty:
             df_tampil = bws["df_bldg"].drop(columns=["_is_conn", "_warna", "_poly_ring"], errors="ignore")
             st.dataframe(df_tampil, width="stretch", hide_index=True)
+
+            csv_bytes = df_tampil.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                label="📥 Unduh Data Inventarisasi Bangunan & Sempadan (.CSV)",
+                data=csv_bytes,
+                file_name=f"Survei_Awal_BWS_Koridor150m_{datetime.now().strftime('%Y%m%d')}.csv",
+                mime="text/csv"
+            )
 
     with tab_profil:
         fig_p, ax_p = plt.subplots(figsize=(8, 3.2))
