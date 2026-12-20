@@ -9,6 +9,12 @@ import zipfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
+from docx import Document
+from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement, parse_xml
+from docx.oxml.ns import nsdecls, qn
+from docx.shared import Inches, Pt, RGBColor
 import ee
 import folium
 from folium.plugins import Draw
@@ -260,7 +266,7 @@ def baca_shp_sungai_zip(uploaded_zip):
     return None
 
 # ==============================================================================
-# SIDEBAR PARAMETER SURVEI AWAL BWS (RINGKAS & FOKUS)
+# SIDEBAR PARAMETER SURVEI AWAL BWS
 # ==============================================================================
 with st.sidebar:
     st.header("⚙️ Parameter Survei Awal BWS")
@@ -452,7 +458,7 @@ def pantau_bmkg_lokus(kode_desa, daftar_kecamatan):
     return hasil
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def ambil_model_medan_3d(coords_tuple, grid_n=180, cache_ver="v20_bws_survey_edition"):
+def ambil_model_medan_3d(coords_tuple, grid_n=180, cache_ver="v21_bws_docx_report"):
     coords = list(coords_tuple)
     lons = [c[0] for c in coords]
     lats = [c[1] for c in coords]
@@ -534,6 +540,468 @@ def ekstrak_ring_poligon_atap(geom_dict, lon_c, lat_c, luas_m2):
     ]
 
 
+# ==============================================================================
+# 5. FUNGSI PEMBUATAN GAMBAR PETA & GRAFIK UNTUK LAPORAN WORD (.DOCX)
+# ==============================================================================
+def buat_peta_situasi_2d_png(lon_grid, lat_grid, rgb_arr, active_coords, df_bldg, rad_semp):
+    fig, ax = plt.subplots(figsize=(8.0, 6.2), dpi=300)
+    extent = [float(lon_grid[0, 0]), float(lon_grid[0, -1]), float(lat_grid[0, 0]), float(lat_grid[-1, 0])]
+    ax.imshow(np.flipud(rgb_arr), extent=extent, aspect="auto")
+
+    # Gambar koridor 150m & zona sempadan pada peta statis
+    try:
+        gdf_line = gpd.GeoDataFrame(
+            geometry=[gpd.points_from_xy([c[0] for c in active_coords], [c[1] for c in active_coords]).unary_union],
+            crs="EPSG:4326"
+        )
+        from shapely.geometry import LineString
+        line_geom = LineString(active_coords)
+        gdf_riv = gpd.GeoDataFrame(geometry=[line_geom], crs="EPSG:4326").to_crs(epsg=3857)
+        buf_150 = gdf_riv.buffer(RADIUS_SKRINING_M).to_crs(epsg=4326)
+        buf_semp = gdf_riv.buffer(rad_semp).to_crs(epsg=4326)
+
+        buf_150.plot(ax=ax, facecolor="#38bdf8", edgecolor="#0284c7", alpha=0.14, linewidth=1.2, linestyle="--")
+        buf_semp.plot(ax=ax, facecolor="#f59e0b", edgecolor="#fbbf24", alpha=0.35, linewidth=1.5)
+    except Exception:
+        pass
+
+    r_lons = [c[0] for c in active_coords]
+    r_lats = [c[1] for c in active_coords]
+    ax.plot(r_lons, r_lats, color="#00ffff", linewidth=2.5, label="Alur Sungai Survei")
+    ax.scatter([r_lons[0]], [r_lats[0]], color="#0284c7", edgecolor="white", s=70, zorder=6, label="Titik Hulu")
+    ax.scatter([r_lons[-1]], [r_lats[-1]], color="#dc2626", edgecolor="white", s=70, zorder=6, label="Titik Hilir")
+
+    if df_bldg is not None and not df_bldg.empty:
+        aman_df = df_bldg[df_bldg["_warna"] == "BIRU"]
+        oranye_df = df_bldg[df_bldg["_warna"] == "ORANYE"]
+        merah_df = df_bldg[df_bldg["_warna"] == "MERAH"]
+
+        if not aman_df.empty:
+            ax.scatter(aman_df["Longitude"], aman_df["Latitude"], c="#38bdf8", edgecolors="#1e3a8a", s=16, alpha=0.85, zorder=4, label=f"Bangunan Aman ({len(aman_df)})")
+        if not oranye_df.empty:
+            ax.scatter(oranye_df["Longitude"], oranye_df["Latitude"], c="#f97316", edgecolors="#fef08a", s=28, alpha=0.95, zorder=5, label=f"Terdampak Ringan ({len(oranye_df)})")
+        if not merah_df.empty:
+            ax.scatter(merah_df["Longitude"], merah_df["Latitude"], c="#ef4444", edgecolors="#ffff00", s=34, alpha=0.98, zorder=6, label=f"Terdampak Tinggi ({len(merah_df)})")
+
+    ax.set_xlim(extent[0], extent[1])
+    ax.set_ylim(extent[2], extent[3])
+    ax.set_title(f"Peta Situasi Koridor 150m & Sempadan {rad_semp}m (Permen PUPR 28/2015)", fontsize=10.5, fontweight="bold", pad=10)
+    ax.set_xlabel("Bujur (Longitude)", fontsize=8.5)
+    ax.set_ylabel("Lintang (Latitude)", fontsize=8.5)
+    ax.tick_params(labelsize=7.5)
+    ax.legend(loc="lower left", fontsize=7.2, framealpha=0.92, facecolor="white")
+    plt.tight_layout()
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=300)
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+
+def buat_peta_medan_3d_png(lon_grid, lat_grid, z_grid, rgb_arr, active_coords, df_bldg, eksagerasi=1.1, meluap=False):
+    fig = plt.figure(figsize=(8.0, 5.8), dpi=300)
+    ax = fig.add_subplot(111, projection="3d")
+
+    step = 2
+    lg = lon_grid[::step, ::step]
+    lt = lat_grid[::step, ::step]
+    zg = z_grid[::step, ::step]
+    fc = rgb_arr[::step, ::step] / 255.0
+
+    ax.plot_surface(
+        lg, lt, zg,
+        facecolors=fc,
+        rstride=1, cstride=1,
+        linewidth=0, antialiased=True, shade=False
+    )
+
+    # Plot garis alur sungai di atas permukaan 3D
+    riv_z = []
+    for r_lon, r_lat in active_coords:
+        ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - r_lon)), 0, z_grid.shape[1] - 1))
+        iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - r_lat)), 0, z_grid.shape[0] - 1))
+        riv_z.append(float(z_grid[iy, ix]) + 0.8)
+
+    riv_color = "#e11d48" if meluap else "#00ffff"
+    ax.plot(
+        [c[0] for c in active_coords],
+        [c[1] for c in active_coords],
+        riv_z,
+        color=riv_color, linewidth=2.6, zorder=10,
+        label="Alur Sungai (Meluap)" if meluap else "Alur Sungai (Normal)"
+    )
+
+    if df_bldg is not None and not df_bldg.empty:
+        terdampak = df_bldg[df_bldg["_warna"].isin(["MERAH", "ORANYE"])]
+        if not terdampak.empty:
+            bz = []
+            for _, rb in terdampak.iterrows():
+                ix = int(np.clip(np.argmin(np.abs(lon_grid[0] - rb["Longitude"])), 0, z_grid.shape[1] - 1))
+                iy = int(np.clip(np.argmin(np.abs(lat_grid[:, 0] - rb["Latitude"])), 0, z_grid.shape[0] - 1))
+                bz.append(float(z_grid[iy, ix]) + 1.2)
+            ax.scatter(
+                terdampak["Longitude"], terdampak["Latitude"], bz,
+                color="#ef4444", edgecolors="white", s=22, zorder=12,
+                label=f"Bangunan Terdampak ({len(terdampak)} Unit)"
+            )
+
+    z_min, z_max = float(np.nanmin(z_grid)), float(np.nanmax(z_grid))
+    z_span = max(z_max - z_min, 10.0)
+    ax.set_zlim(z_min, z_min + z_span * (1.8 / max(eksagerasi, 0.8)))
+    ax.view_init(elev=38, azim=-55)
+    ax.set_title("Model Medan Digital 3D (Copernicus DEM 30m + Citra Satelit)", fontsize=10.5, fontweight="bold", pad=8)
+    ax.set_xlabel("Bujur", fontsize=8)
+    ax.set_ylabel("Lintang", fontsize=8)
+    ax.set_zlabel("Elevasi (mdpl)", fontsize=8)
+    ax.tick_params(labelsize=7)
+    ax.legend(loc="upper left", fontsize=7.5)
+    plt.tight_layout()
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=300)
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+
+def buat_grafik_penampang_melintang(bentuk, b_w, h_b, h_air_sekarang, h_air_maks):
+    fig, ax = plt.subplots(figsize=(7.5, 3.8), dpi=300)
+    fig.patch.set_facecolor("#ffffff")
+    ax.set_facecolor("#ffffff")
+
+    h_total_plot = max(h_b * 1.25, h_air_maks * 1.15, 1.0)
+    h_air_clip = min(h_air_sekarang, h_total_plot)
+
+    if bentuk == "Gorong-Gorong / Pipa Bulat":
+        R = max(b_w, h_b) / 2.0
+        theta = np.linspace(0, 2 * np.pi, 300)
+        x_circ = R * np.cos(theta)
+        y_circ = R + R * np.sin(theta)
+        ax.plot(x_circ, y_circ, color="#1e293b", linewidth=2.2)
+
+        y_fill = np.linspace(0, min(h_air_sekarang, 2 * R), 150)
+        for yv in y_fill:
+            dx = np.sqrt(max(0.0, R ** 2 - (yv - R) ** 2))
+            ax.plot([-dx, dx], [yv, yv], color="#2b8cbe", linewidth=2.2, alpha=0.85)
+        x_lim = R * 1.35
+        y_lim = 2 * R * 1.12
+    elif bentuk == "Trapesium Alami (Talud 1:1)":
+        m = 1.0
+        x_sal = [-(b_w / 2 + m * h_b), -b_w / 2, b_w / 2, (b_w / 2 + m * h_b)]
+        y_sal = [h_b, 0, 0, h_b]
+        ax.plot(x_sal, y_sal, color="#1e293b", linewidth=2.5, label="Profil Palung Eksisting")
+
+        if h_air_clip > 0:
+            x_air = [-(b_w / 2 + m * h_air_clip), -b_w / 2, b_w / 2, (b_w / 2 + m * h_air_clip)]
+            y_air = [h_air_clip, 0, 0, h_air_clip]
+            ax.fill(x_air, y_air, color="#2b8cbe", alpha=0.88)
+        x_lim = (b_w / 2 + m * h_total_plot) * 1.15
+        y_lim = h_total_plot
+    else:  # Persegi Beton
+        x_sal = [-b_w / 2, -b_w / 2, b_w / 2, b_w / 2]
+        y_sal = [h_b, 0, 0, h_b]
+        ax.plot(x_sal, y_sal, color="#1e293b", linewidth=2.5)
+        if h_air_clip > 0:
+            ax.fill([-b_w / 2, -b_w / 2, b_w / 2, b_w / 2], [h_air_clip, 0, 0, h_air_clip], color="#2b8cbe", alpha=0.88)
+        x_lim = (b_w / 2) * 1.45
+        y_lim = h_total_plot
+
+    ax.axhline(h_b, color="#dc2626", linestyle="--", linewidth=1.3)
+    ax.text(x_lim * 0.92, h_b + (y_lim * 0.02), f"Tinggi Tebing Kritis: {h_b:.2f} m", color="#dc2626", fontsize=8, ha="right", fontweight="bold")
+
+    h_avg = round(h_air_clip * 0.85, 2)
+    if h_avg > 0:
+        ax.axhline(h_avg, color="#16a34a", linestyle="-.", linewidth=1.1)
+        ax.text(-x_lim * 0.92, h_avg + (y_lim * 0.02), f"Rata-rata: {h_avg:.2f} m", color="#16a34a", fontsize=8, ha="left")
+
+    ax.set_xlim(-x_lim, x_lim)
+    ax.set_ylim(0, y_lim)
+    ax.set_title("Penampang Melintang Saluran (Cross Section)", fontsize=11, fontweight="bold", color="#0f172a", pad=10)
+    ax.set_xlabel("Lebar Saluran (m)", fontsize=8.5, color="#475569")
+    ax.set_ylabel("Tinggi Muka Air (m)", fontsize=8.5, color="#475569")
+    ax.grid(True, linestyle=":", alpha=0.5, color="#cbd5e1")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.tick_params(labelsize=8, colors="#475569")
+    plt.tight_layout()
+    return fig
+
+
+def buat_grafik_profil_memanjang(prof_dist, prof_elev):
+    fig_p, ax_p = plt.subplots(figsize=(8.0, 3.3), dpi=300)
+    ax_p.plot(prof_dist, prof_elev, marker="o", markersize=4, color="#0284c7", linewidth=2, label="Elevasi Dasar Lembah (DEM)")
+    ax_p.fill_between(prof_dist, prof_elev, min(prof_elev) - 2, color="#38bdf8", alpha=0.2)
+    ax_p.set_title("Profil Memanjang Sungai dari Hulu ke Hilir (Long Section)", fontsize=10.5, fontweight="bold", color="#0f172a")
+    ax_p.set_xlabel("Jarak Hulu ke Hilir (m)", fontsize=8.5)
+    ax_p.set_ylabel("Elevasi (mdpl)", fontsize=8.5)
+    ax_p.grid(True, linestyle="--", alpha=0.4)
+    ax_p.tick_params(labelsize=8)
+    ax_p.legend(loc="upper right", fontsize=8)
+    plt.tight_layout()
+    return fig_p
+
+
+# ==============================================================================
+# 6. FUNGSI PEMBUATAN DOKUMEN LAPORAN WORD (.DOCX) LENGKAP & DETAIL
+# ==============================================================================
+def set_cell_shading(cell, fill_hex):
+    tcPr = cell._tc.get_or_add_tcPr()
+    shd = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{fill_hex}"/>')
+    tcPr.append(shd)
+
+
+def set_table_borders(table, color="CBD5E1", sz="4"):
+    tblPr = table._tbl.tblPr
+    borders = parse_xml(f'''
+        <w:tblBorders {nsdecls("w")}>
+            <w:top w:val="single" w:sz="{sz}" w:space="0" w:color="{color}"/>
+            <w:bottom w:val="single" w:sz="{sz}" w:space="0" w:color="{color}"/>
+            <w:left w:val="single" w:sz="{sz}" w:space="0" w:color="{color}"/>
+            <w:right w:val="single" w:sz="{sz}" w:space="0" w:color="{color}"/>
+            <w:insideH w:val="single" w:sz="{sz}" w:space="0" w:color="{color}"/>
+            <w:insideV w:val="single" w:sz="{sz}" w:space="0" w:color="{color}"/>
+        </w:tblBorders>
+    ''')
+    tblPr.append(borders)
+
+
+def tambah_tabel_df(doc, df, col_widths=None, font_size=8.5):
+    table = doc.add_table(rows=1, cols=len(df.columns))
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    set_table_borders(table)
+
+    hdr_cells = table.rows[0].cells
+    for idx, col_name in enumerate(df.columns):
+        hdr_cells[idx].text = str(col_name)
+        set_cell_shading(hdr_cells[idx], "0F172A")
+        hdr_cells[idx].vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        for p in hdr_cells[idx].paragraphs:
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            for r in p.runs:
+                r.bold = True
+                r.font.size = Pt(font_size)
+                r.font.color.rgb = RGBColor(255, 255, 255)
+        if col_widths and idx < len(col_widths):
+            hdr_cells[idx].width = Inches(col_widths[idx])
+
+    for r_idx, row in df.iterrows():
+        row_cells = table.add_row().cells
+        bg_hex = "F8FAFC" if r_idx % 2 == 1 else "FFFFFF"
+        for c_idx, val in enumerate(row):
+            row_cells[c_idx].text = str(val)
+            set_cell_shading(row_cells[c_idx], bg_hex)
+            row_cells[c_idx].vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            for p in row_cells[c_idx].paragraphs:
+                for r in p.runs:
+                    r.font.size = Pt(font_size)
+                    r.font.color.rgb = RGBColor(15, 23, 42)
+            if col_widths and c_idx < len(col_widths):
+                row_cells[c_idx].width = Inches(col_widths[c_idx])
+    return table
+
+
+def generate_laporan_docx_bws(
+    status, bws, bentuk_penampang, b_width, h_bank, n_manning,
+    radius_sempadan, label_sempadan_pilihan, mode_simulasi,
+    q_puncak_simulasi, q_rata_rata_simulasi, intensitas_puncak_bmkg,
+    tinggi_air_dalam_saluran, puncak_muka_air_m, jml_rumah_terdampak,
+    bmkg_rows_3hari, img_peta_2d_buf, img_peta_3d_buf, img_cross_buf, img_profil_buf
+):
+    doc = Document()
+
+    for section in doc.sections:
+        section.top_margin = Inches(0.75)
+        section.bottom_margin = Inches(0.75)
+        section.left_margin = Inches(0.75)
+        section.right_margin = Inches(0.75)
+
+    style_normal = doc.styles["Normal"]
+    style_normal.font.name = "Calibri"
+    style_normal.font.size = Pt(10.5)
+    style_normal.font.color.rgb = RGBColor(30, 41, 59)
+
+    # KOP / HEADER LAPORAN
+    p_kop = doc.add_paragraph()
+    p_kop.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r_inst = p_kop.add_run("LAPORAN TEKNIS SURVEI AWAL HIDROLIKA, SEMPADAN & MITIGASI BANJIR\n")
+    r_inst.bold = True
+    r_inst.font.size = Pt(14)
+    r_inst.font.color.rgb = RGBColor(2, 132, 199)
+
+    r_sub = p_kop.add_run(f"LOKUS KAJIAN: {LABEL_WILAYAH_TAMPILAN}\n")
+    r_sub.bold = True
+    r_sub.font.size = Pt(11.5)
+    r_sub.font.color.rgb = RGBColor(15, 23, 42)
+
+    r_meta = p_kop.add_run(
+        f"Koordinat Tengah: {LAT_LOKUS:.6f}, {LON_LOKUS:.6f} | Kode Wilayah BMKG: {KODE_DESA_BMKG} | "
+        f"Waktu Evaluasi: {status['waktu_cek']}"
+    )
+    r_meta.font.size = Pt(9)
+    r_meta.font.color.rgb = RGBColor(100, 116, 139)
+
+    doc.add_paragraph("_" * 92)
+
+    # RINGKASAN EKSEKUTIF
+    h_exec = doc.add_heading("RINGKASAN EKSEKUTIF HASIL SURVEI AWAL", level=1)
+    h_exec.runs[0].font.color.rgb = RGBColor(15, 23, 42)
+
+    status_hidrolis = (
+        f"BERPOTENSI MELUAP (+{puncak_muka_air_m:.2f} m di atas tebing kritis)"
+        if puncak_muka_air_m > 0
+        else "AMAN TERTAMPUNG DI DALAM PALUNG EKSISTING"
+    )
+    p_exec = doc.add_paragraph(
+        f"Kajian survei awal hidrologi dan hidrolika dilaksanakan sepanjang {bws['L_m']:.1f} meter alur sungai "
+        f"dengan luas Daerah Tangkapan Air (DTA) efektif sebesar {bws['area_ha']:.2f} Hektare pada koridor skrining "
+        f"radius {RADIUS_SKRINING_M} meter. Berdasarkan simulasi mode '{mode_simulasi}', debit puncak aliran tercatat "
+        f"sebesar {q_puncak_simulasi:.2f} m³/detik terhadap kapasitas tampung penampang eksisting sebesar "
+        f"{bws['Q_kap']:.2f} m³/detik. Dengan demikian, status hidrolis alur dinyatakan {status_hidrolis}. "
+        f"Dari total {bws['jml_total_skrining']} unit bangunan teridentifikasi di koridor 150 m, terdapat "
+        f"{bws['jml_sempadan']} unit bangunan berada di dalam zona sempadan ({radius_sempadan} m) dan "
+        f"{jml_rumah_terdampak} unit bangunan berpotensi terdampak genangan luapan."
+    )
+    p_exec.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+
+    # BAB 1: PARAMETER MORFOMETRI & HIDROLIKA EKSISTING
+    h1 = doc.add_heading("1. PARAMETER MORFOMETRI DTA, TUTUPAN LAHAN & HIDROLIKA EKSISTING", level=1)
+    h1.runs[0].font.color.rgb = RGBColor(15, 23, 42)
+
+    doc.add_paragraph(
+        "Analisis karakteristik fisik daerah tangkapan air (DTA) dan kapasitas alur eksisting menggunakan "
+        "data Copernicus DEM 30m, ESA WorldCover 10m, serta perhitungan hidrolika saluran terbuka Manning:"
+    )
+
+    df_param = pd.DataFrame([
+        ["Luas Daerah Tangkapan Air (DTA)", f"{bws['area_ha']:.2f} Ha", "Buffer hidrologis 500 m koridor aliran"],
+        ["Panjang Segmen Sungai Disurvei (L)", f"{bws['L_m']:.1f} m", "Hasil digitasi / ekstraksi alur sungai"],
+        ["Kemiringan Memanjang Rata-rata (S)", f"{bws['S_slope']:.5f} m/m", "Selisih elevasi hulu-hilir terhadap panjang alur"],
+        ["Koefisien Limpasan Gabungan (C)", f"{bws['c_runoff']:.3f}", "Kalibrasi tutupan lahan ESA WorldCover"],
+        ["Waktu Konsentrasi Aliran (Tc)", f"{bws['tc_min']:.1f} menit", "Persamaan Kirpich untuk respon puncak banjir"],
+        ["Bentuk Penampang Eksisting", bentuk_penampang, f"Lebar dasar {b_width:.2f} m, Tinggi tebing {h_bank:.2f} m"],
+        ["Koefisien Kekasaran Manning (n)", f"{n_manning:.3f}", "Parameter kekasaran dasar dan tebing saluran"],
+        ["Kapasitas Palung Eksisting (Q_kap)", f"{bws['Q_kap']:.2f} m³/detik", "Debit maksimum sebelum air meluap ke bantaran"],
+        ["Ambang Intensitas Hujan Kritis (I_kritis)", f"{bws['I_meluap']:.1f} mm/jam", "Batas curah hujan penyebab luapan awal"],
+        ["Tinggi Muka Air Maksimum (Tirante)", f"{tinggi_air_dalam_saluran:.2f} m", f"Tinggi luapan di atas tebing: +{puncak_muka_air_m:.2f} m"],
+        ["Luas Potensi Genangan HAND <= 2.0m", f"{bws['luas_gen_ha']:.2f} Ha", f"Permukiman: {bws['luas_mukim_ha']:.2f} Ha | Sawah/Kebun: {bws['luas_sawah_ha']:.2f} Ha"],
+        ["Kriteria Garis Sempadan (Permen PUPR 28/2015)", f"{radius_sempadan} meter", label_sempadan_pilihan],
+    ], columns=["Parameter Teknis", "Nilai Hasil Analisis", "Keterangan / Basis Perhitungan"])
+    tambah_tabel_df(doc, df_param, col_widths=[2.4, 1.8, 2.8], font_size=8.5)
+
+    # BAB 2: VISUALISASI PETA & GRAFIK HIDROLIKA
+    doc.add_page_break()
+    h2 = doc.add_heading("2. VISUALISASI PETA SITUASI, MEDAN 3D & GRAFIK HIDROLIKA", level=1)
+    h2.runs[0].font.color.rgb = RGBColor(15, 23, 42)
+
+    # Gambar 1: Peta 2D
+    doc.add_heading("2.1 Peta Situasi Koridor 150 m, Zona Sempadan & Sebaran Bangunan", level=2)
+    p_img1 = doc.add_paragraph()
+    p_img1.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_img1.add_run().add_picture(img_peta_2d_buf, width=Inches(6.4))
+    p_cap1 = doc.add_paragraph(
+        f"Gambar 1. Peta sebaran bangunan dalam radius {RADIUS_SKRINING_M} m, garis sempadan {radius_sempadan} m (arsiran kuning), "
+        "dan klasifikasi tingkat kerawanan luapan bangunan."
+    )
+    p_cap1.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_cap1.runs[0].italic = True
+    p_cap1.runs[0].font.size = Pt(8.5)
+
+    # Gambar 2: Model Medan 3D
+    doc.add_heading("2.2 Model Medan Digital 3D & Elevasi Alur Sungai", level=2)
+    p_img2 = doc.add_paragraph()
+    p_img2.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_img2.add_run().add_picture(img_peta_3d_buf, width=Inches(6.4))
+    p_cap2 = doc.add_paragraph(
+        "Gambar 2. Visualisasi morfologi lembah sungai 3D (Copernicus DEM 30m) beserta trase sungai dan titik bangunan terdampak."
+    )
+    p_cap2.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_cap2.runs[0].italic = True
+    p_cap2.runs[0].font.size = Pt(8.5)
+
+    doc.add_page_break()
+    # Gambar 3: Cross Section
+    doc.add_heading("2.3 Grafik Penampang Melintang Saluran (Cross Section Eksisting)", level=2)
+    p_img3 = doc.add_paragraph()
+    p_img3.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_img3.add_run().add_picture(img_cross_buf, width=Inches(6.3))
+    p_cap3 = doc.add_paragraph(
+        f"Gambar 3. Profil penampang melintang ({bentuk_penampang}, B={b_width:.2f} m, H={h_bank:.2f} m) terhadap tinggi muka air simulasi."
+    )
+    p_cap3.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_cap3.runs[0].italic = True
+    p_cap3.runs[0].font.size = Pt(8.5)
+
+    # Gambar 4: Long Section
+    doc.add_heading("2.4 Grafik Profil Memanjang Sungai (Long Section Hulu – Hilir)", level=2)
+    p_img4 = doc.add_paragraph()
+    p_img4.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_img4.add_run().add_picture(img_profil_buf, width=Inches(6.3))
+    p_cap4 = doc.add_paragraph(
+        f"Gambar 4. Profil kemiringan memanjang alur sungai sepanjang {bws['L_m']:.1f} m dengan gradien rata-rata S = {bws['S_slope']:.5f}."
+    )
+    p_cap4.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_cap4.runs[0].italic = True
+    p_cap4.runs[0].font.size = Pt(8.5)
+
+    # BAB 3: SIMULASI SKENARIO HUJAN & PRAKIRAAN BMKG 72 JAM
+    doc.add_page_break()
+    h3 = doc.add_heading("3. ANALISIS SKENARIO DEBIT RENCANA & PRAKIRAAN BMKG 72 JAM", level=1)
+    h3.runs[0].font.color.rgb = RGBColor(15, 23, 42)
+
+    doc.add_heading("3.1 Uji Sensitivitas Skenario Hujan Ekstrem", level=2)
+    doc.add_paragraph(
+        "Tabel berikut menyajikan respon kapasitas palung eksisting dan jumlah unit rumah terdampak pada "
+        "empat skenario intensitas hujan rencana (15 mm/jam hingga 80 mm/jam):"
+    )
+    tambah_tabel_df(doc, bws["df_sim"], col_widths=[1.6, 1.0, 1.1, 0.9, 1.0, 1.4], font_size=8.0)
+
+    doc.add_heading("3.2 Jadwal Prakiraan Cuaca & Debit Aliran BMKG (72 Jam Ke Depan)", level=2)
+    df_bmkg_doc = pd.DataFrame(bmkg_rows_3hari).drop(columns=["waktu_iso"], errors="ignore")
+    tambah_tabel_df(doc, df_bmkg_doc, col_widths=[1.1, 1.5, 1.0, 1.0, 1.1, 1.3], font_size=7.8)
+
+    # BAB 4: KESIMPULAN & REKOMENDASI TEKNIS SURVEI LANJUTAN BWS
+    h4 = doc.add_heading("4. KESIMPULAN & REKOMENDASI TINDAK LANJUT BWS", level=1)
+    h4.runs[0].font.color.rgb = RGBColor(15, 23, 42)
+
+    rekom_list = [
+        f"Pengukuran Terestris Detail (Topografi & Batimetri): Tim survei BWS disarankan memasang patok STA setiap 25–50 meter "
+        f"pada segmen alur yang berdekatan dengan {jml_rumah_terdampak} unit rumah terdampak untuk memvalidasi dimensi penampang aktual.",
+        f"Pengendalian & Penertiban Garis Sempadan Sungai: Ditemukan {bws['jml_sempadan']} unit bangunan berada di dalam radius "
+        f"{radius_sempadan} meter dari as/tepi sungai sesuai {label_sempadan_pilihan}. Perlu dilakukan sosialisasi dan pemasangan patok batas sempadan.",
+        "Pembersihan Sedimen & Penyempitan Alur: Menjaga nilai kekasaran Manning mendekati kondisi saluran bersih untuk mempertahankan "
+        f"kapasitas tampung minimum {bws['Q_kap']:.2f} m³/detik sebelum pekerjaan normalisasi/tanggul direncanakan pada tahap DED.",
+        "Integrasi Peringatan Dini Berbasis Prakiraan BMKG: Memantau ambang batas hujan kritis sebesar "
+        f"{bws['I_meluap']:.1f} mm/jam sebagai pemicu status siaga warga di koridor Dumati – Talumelito."
+    ]
+    for item_rek in rekom_list:
+        p_r = doc.add_paragraph(item_rek, style="List Bullet")
+        p_r.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+
+    # LAMPIRAN: DAFTAR KOORDINAT BANGUNAN KORIDOR 150M
+    doc.add_page_break()
+    h_lamp = doc.add_heading("LAMPIRAN: INVENTARISASI KOORDINAT BANGUNAN KORIDOR 150 METER", level=1)
+    h_lamp.runs[0].font.color.rgb = RGBColor(15, 23, 42)
+
+    if not bws["df_bldg"].empty:
+        df_lampiran = bws["df_bldg"].drop(columns=["_is_conn", "_warna", "_poly_ring"], errors="ignore")
+        doc.add_paragraph(
+            f"Total bangunan terdeteksi dalam radius {RADIUS_SKRINING_M} meter dari alur sungai: {len(df_lampiran)} unit. "
+            "Data diurutkan berdasarkan jarak terdekat dengan alur sungai:"
+        )
+        tambah_tabel_df(doc, df_lampiran, font_size=7.2)
+    else:
+        doc.add_paragraph("Tidak ditemukan bangunan terdeteksi dalam radius 150 meter pada segmen alur ini.")
+
+    out_buf = io.BytesIO()
+    doc.save(out_buf)
+    out_buf.seek(0)
+    return out_buf
+
+
+# ==============================================================================
+# 7. KANVAS 3D INTERAKTIF THREE.JS
+# ==============================================================================
 def render_kanvas_3d_threejs(
     lon_grid, lat_grid, z_grid, rgb_arr, df_bldg, active_coords,
     eksagerasi=1.1, bmkg_rows_3hari=None, q_kap=1.74,
@@ -1197,68 +1665,6 @@ def render_kanvas_3d_threejs(
     components.html(html_code, height=710)
 
 
-def buat_grafik_penampang_melintang(bentuk, b_w, h_b, h_air_sekarang, h_air_maks):
-    fig, ax = plt.subplots(figsize=(7.5, 3.8))
-    fig.patch.set_facecolor("#ffffff")
-    ax.set_facecolor("#ffffff")
-
-    h_total_plot = max(h_b * 1.25, h_air_maks * 1.15, 1.0)
-    h_air_clip = min(h_air_sekarang, h_total_plot)
-
-    if bentuk == "Gorong-Gorong / Pipa Bulat":
-        R = max(b_w, h_b) / 2.0
-        theta = np.linspace(0, 2 * np.pi, 300)
-        x_circ = R * np.cos(theta)
-        y_circ = R + R * np.sin(theta)
-        ax.plot(x_circ, y_circ, color="#1e293b", linewidth=2.2)
-
-        y_fill = np.linspace(0, min(h_air_sekarang, 2 * R), 150)
-        for yv in y_fill:
-            dx = np.sqrt(max(0.0, R ** 2 - (yv - R) ** 2))
-            ax.plot([-dx, dx], [yv, yv], color="#2b8cbe", linewidth=2.2, alpha=0.85)
-        x_lim = R * 1.35
-        y_lim = 2 * R * 1.12
-    elif bentuk == "Trapesium Alami (Talud 1:1)":
-        m = 1.0
-        x_sal = [-(b_w / 2 + m * h_b), -b_w / 2, b_w / 2, (b_w / 2 + m * h_b)]
-        y_sal = [h_b, 0, 0, h_b]
-        ax.plot(x_sal, y_sal, color="#1e293b", linewidth=2.5, label="Profil Palung Eksisting")
-
-        if h_air_clip > 0:
-            x_air = [-(b_w / 2 + m * h_air_clip), -b_w / 2, b_w / 2, (b_w / 2 + m * h_air_clip)]
-            y_air = [h_air_clip, 0, 0, h_air_clip]
-            ax.fill(x_air, y_air, color="#2b8cbe", alpha=0.88)
-        x_lim = (b_w / 2 + m * h_total_plot) * 1.15
-        y_lim = h_total_plot
-    else:  # Persegi Beton
-        x_sal = [-b_w / 2, -b_w / 2, b_w / 2, b_w / 2]
-        y_sal = [h_b, 0, 0, h_b]
-        ax.plot(x_sal, y_sal, color="#1e293b", linewidth=2.5)
-        if h_air_clip > 0:
-            ax.fill([-b_w / 2, -b_w / 2, b_w / 2, b_w / 2], [h_air_clip, 0, 0, h_air_clip], color="#2b8cbe", alpha=0.88)
-        x_lim = (b_w / 2) * 1.45
-        y_lim = h_total_plot
-
-    ax.axhline(h_b, color="#dc2626", linestyle="--", linewidth=1.3)
-    ax.text(x_lim * 0.92, h_b + (y_lim * 0.02), f"Tinggi Tebing Kritis: {h_b:.2f} m", color="#dc2626", fontsize=8, ha="right", fontweight="bold")
-
-    h_avg = round(h_air_clip * 0.85, 2)
-    if h_avg > 0:
-        ax.axhline(h_avg, color="#16a34a", linestyle="-.", linewidth=1.1)
-        ax.text(-x_lim * 0.92, h_avg + (y_lim * 0.02), f"Rata-rata: {h_avg:.2f} m", color="#16a34a", fontsize=8, ha="left")
-
-    ax.set_xlim(-x_lim, x_lim)
-    ax.set_ylim(0, y_lim)
-    ax.set_title("Penampang Melintang Saluran (Cross Section)", fontsize=11, fontweight="bold", color="#0f172a", pad=10)
-    ax.set_xlabel("Lebar Saluran (m)", fontsize=8.5, color="#475569")
-    ax.set_ylabel("Tinggi Muka Air (m)", fontsize=8.5, color="#475569")
-    ax.grid(True, linestyle=":", alpha=0.5, color="#cbd5e1")
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.tick_params(labelsize=8, colors="#475569")
-    plt.tight_layout()
-    return fig
-
 @st.cache_data(ttl=3600)
 def analisis_survei_awal_bws(bentuk_pen, b_w, h_b, n_man, rad_semp, coords_tuple, mode_satelit=False):
     coords = list(coords_tuple)
@@ -1493,7 +1899,7 @@ def analisis_survei_awal_bws(bentuk_pen, b_w, h_b, n_man, rad_semp, coords_tuple
     }
 
 # ==============================================================================
-# 5. EKSEKUSI DATA & KALKULASI REAL-TIME
+# 8. EKSEKUSI DATA & KALKULASI REAL-TIME
 # ==============================================================================
 status = pantau_bmkg_lokus(KODE_DESA_BMKG, KECAMATAN_PANTAU)
 if status["curah_hujan_mm"] is None:
@@ -1535,7 +1941,7 @@ active_coords = (
     else st.session_state["custom_river_coords"]
 )
 geom_signature = hashlib.md5(
-    f"v20_bws_survey_edition_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
+    f"v21_bws_docx_report_{sumber_alur}_{bentuk_penampang}_{radius_sempadan}_{json.dumps(active_coords)}".encode("utf-8")
 ).hexdigest()[:12]
 
 bws = None
@@ -1635,7 +2041,7 @@ if bws is not None:
         bws["df_bldg"]["Status Genangan"] = status_genang_list
 
 # ==============================================================================
-# 6. TAMPILAN UTAMA
+# 9. TAMPILAN UTAMA & PANEL UNDUH LAPORAN LENGKAP (.DOCX + .CSV)
 # ==============================================================================
 st.markdown(f"""
 <div style="text-align: center; padding: 6px 0 14px 0;">
@@ -1649,6 +2055,75 @@ st.markdown(f"""
 """, unsafe_allow_html=True)
 
 if gee_aktif and bws is not None:
+    lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
+        tuple(tuple(c) for c in active_coords),
+        grid_n=180,
+        cache_ver="v21_bws_docx_report"
+    )
+
+    # Panel Ekspor Laporan Lengkap (Word .docx dengan Peta 2D, Peta 3D, Grafik Cross & Long Section + Tabel Lengkap)
+    with st.expander("📄 UNDUH LAPORAN SURVEI AWAL BWS LENGKAP & DETAIL (WORD .DOCX + GAMBAR PETA & GRAFIK)", expanded=True):
+        col_exp_info, col_exp_btn1, col_exp_btn2 = st.columns([2.2, 1.1, 1.0])
+        with col_exp_info:
+            st.markdown(
+                "**Paket Laporan Teknis Siap Cetak:** Mencakup ringkasan eksekutif, parameter DTA & Manning, "
+                "**Peta Situasi 2D & Sempadan**, **Model Medan 3D**, **Grafik Cross Section**, **Grafik Long Section**, "
+                "prakiraan BMKG 72 jam, analisis skenario hujan, rekomendasi BWS, dan lampiran koordinat seluruh bangunan."
+            )
+        with col_exp_btn1:
+            if st.button("🛠️ Siapkan Laporan Word (.docx)", type="primary", width="stretch"):
+                with st.spinner("Merender peta 2D, model 3D, grafik cross/long section (300 DPI) & menyusun dokumen Word..."):
+                    img_2d_buf = buat_peta_situasi_2d_png(
+                        lon_g, lat_g, rgb_g, active_coords, bws["df_bldg"], radius_sempadan
+                    )
+                    img_3d_buf = buat_peta_medan_3d_png(
+                        lon_g, lat_g, z_g, rgb_g, active_coords, bws["df_bldg"],
+                        eksagerasi=eksagerasi_z, meluap=(puncak_muka_air_m > 0)
+                    )
+                    fig_c_rep = buat_grafik_penampang_melintang(
+                        bentuk_penampang, b_width, h_bank, tinggi_air_dalam_saluran, h_bank + puncak_muka_air_m
+                    )
+                    img_cross_buf = io.BytesIO()
+                    fig_c_rep.savefig(img_cross_buf, format="png", dpi=300)
+                    plt.close(fig_c_rep)
+                    img_cross_buf.seek(0)
+
+                    fig_p_rep = buat_grafik_profil_memanjang(bws["prof_dist"], bws["prof_elev"])
+                    img_profil_buf = io.BytesIO()
+                    fig_p_rep.savefig(img_profil_buf, format="png", dpi=300)
+                    plt.close(fig_p_rep)
+                    img_profil_buf.seek(0)
+
+                    docx_buf = generate_laporan_docx_bws(
+                        status, bws, bentuk_penampang, b_width, h_bank, n_manning,
+                        radius_sempadan, label_sempadan_pilihan, mode_simulasi,
+                        q_puncak_simulasi, q_rata_rata_simulasi, intensitas_puncak_bmkg,
+                        tinggi_air_dalam_saluran, puncak_muka_air_m, jml_rumah_terdampak,
+                        bmkg_rows_3hari, img_2d_buf, img_3d_buf, img_cross_buf, img_profil_buf
+                    )
+                    st.session_state["ready_docx_bytes"] = docx_buf.getvalue()
+                    st.session_state["ready_docx_name"] = f"Laporan_Survei_Awal_Hidrolika_BWS_{datetime.now().strftime('%Y%m%d_%H%M')}.docx"
+
+            if st.session_state.get("ready_docx_bytes"):
+                st.download_button(
+                    label="📥 Download File Word (.docx)",
+                    data=st.session_state["ready_docx_bytes"],
+                    file_name=st.session_state["ready_docx_name"],
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    width="stretch"
+                )
+
+        with col_exp_btn2:
+            if not bws["df_bldg"].empty:
+                df_csv_exp = bws["df_bldg"].drop(columns=["_is_conn", "_warna", "_poly_ring"], errors="ignore")
+                st.download_button(
+                    label="📊 Unduh Data GIS/Excel (.CSV)",
+                    data=df_csv_exp.to_csv(index=False).encode("utf-8"),
+                    file_name=f"Koordinat_Bangunan_Sempadan_BWS_{datetime.now().strftime('%Y%m%d')}.csv",
+                    mime="text/csv",
+                    width="stretch"
+                )
+
     col_map2d, col_metrics = st.columns([1.25, 1.0], gap="medium")
 
     with col_map2d:
@@ -1662,7 +2137,6 @@ if gee_aktif and bws is not None:
             control=True
         ).add_to(m)
 
-        # Zona Buffer Garis Sempadan Sungai (Permen PUPR 28/2015)
         if bws.get("sempadan_geojson"):
             folium.GeoJson(
                 bws["sempadan_geojson"],
@@ -1732,6 +2206,7 @@ if gee_aktif and bws is not None:
             st.session_state["custom_river_coords"] = drawn_coords
             st.session_state["force_manual_mode"] = True
             simpan_sungai_manual(drawn_coords)
+            st.session_state["ready_docx_bytes"] = None
             st.session_state["draw_version"] += 1
             st.rerun()
 
@@ -1792,11 +2267,6 @@ if gee_aktif and bws is not None:
 
     # BARIS 2: KANVAS 3D THREE.JS
     try:
-        lon_g, lat_g, z_g, rgb_g = ambil_model_medan_3d(
-            tuple(tuple(c) for c in active_coords),
-            grid_n=180,
-            cache_ver="v20_bws_survey_edition"
-        )
         render_kanvas_3d_threejs(
             lon_g, lat_g, z_g, rgb_g,
             bws["df_bldg"],
@@ -1816,7 +2286,7 @@ if gee_aktif and bws is not None:
     except Exception as err_3d:
         st.warning(f"Render medan 3D sedang memuat ulang: {err_3d}")
 
-    # BARIS 3: TAB CROSS SECTION + TABEL INVENTARISASI & EKSPOR CSV + PROFIL MEMANJANG
+    # BARIS 3: TAB CROSS SECTION + TABEL INVENTARISASI & PROFIL MEMANJANG
     st.divider()
     tab_cross, tab_tabel, tab_profil = st.tabs([
         "📐 Penampang Melintang Saluran (Cross Section)",
@@ -1833,6 +2303,7 @@ if gee_aktif and bws is not None:
             h_bank + puncak_muka_air_m
         )
         st.pyplot(fig_cross, width="stretch")
+        plt.close(fig_cross)
 
     with tab_tabel:
         st.subheader("Simulasi Debit Skenario Hujan")
@@ -1843,19 +2314,7 @@ if gee_aktif and bws is not None:
             df_tampil = bws["df_bldg"].drop(columns=["_is_conn", "_warna", "_poly_ring"], errors="ignore")
             st.dataframe(df_tampil, width="stretch", hide_index=True)
 
-            csv_bytes = df_tampil.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                label="📥 Unduh Data Inventarisasi Bangunan & Sempadan (.CSV)",
-                data=csv_bytes,
-                file_name=f"Survei_Awal_BWS_Koridor150m_{datetime.now().strftime('%Y%m%d')}.csv",
-                mime="text/csv"
-            )
-
     with tab_profil:
-        fig_p, ax_p = plt.subplots(figsize=(8, 3.2))
-        ax_p.plot(bws["prof_dist"], bws["prof_elev"], marker="o", color="#0284c7", linewidth=2)
-        ax_p.fill_between(bws["prof_dist"], bws["prof_elev"], min(bws["prof_elev"]) - 2, color="#38bdf8", alpha=0.2)
-        ax_p.set_xlabel("Jarak Hulu ke Hilir (m)")
-        ax_p.set_ylabel("Elevasi (mdpl)")
-        ax_p.grid(True, linestyle="--", alpha=0.4)
+        fig_p = buat_grafik_profil_memanjang(bws["prof_dist"], bws["prof_elev"])
         st.pyplot(fig_p)
+        plt.close(fig_p)
